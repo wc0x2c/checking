@@ -1,851 +1,724 @@
-use super::{AVG_COLOR, LOW_COLOR, MAX_COLOR, PIT_COLOR, PUSH_COLOR};
-use checking_fuel::AppState;
-use eframe::egui;
-use egui::{Color32, RichText};
-use egui_extras::{Column, TableBuilder};
-use egui_plot::{Line, Plot, PlotPoints, VLine};
+//! The Fuel page: the status cards, the strategy cards, the fuel use chart, the stint timeline and
+//! the lap table.
+//!
+//! All fuel and pit values come from `strategy::analyze`. The overlays use the same function. Read
+//! the values from the analysis, and do not calculate them again here.
+//!
+//! Each section keeps its space when it has no data. Thus, when telemetry arrives during a race, the
+//! text on the page changes but nothing moves.
 
-// Color constants
-const WARNING_BACKGROUND_COLOR: Color32 = Color32::from_rgb(80, 20, 20);
-const CHART_BACKGROUND_COLOR: Color32 = Color32::from_rgb(25, 25, 30);
-const CHART_STROKE_COLOR: Color32 = Color32::from_rgb(60, 60, 70);
+use checking_fuel::{AppState, SimulationResult};
+use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, canvas, div, px};
 
-const HEADER_TEXT_COLOR: Color32 = Color32::from_rgb(200, 200, 220);
-const WARNING_TEXT_LIGHT_COLOR: Color32 = Color32::from_rgb(255, 200, 200);
-const CAUTION_TEXT_COLOR: Color32 = super::CAUTION_TEXT_COLOR;
-const PUSH_TEXT_COLOR: Color32 = Color32::from_rgb(255, 150, 150);
-const LOW_TEXT_COLOR: Color32 = Color32::from_rgb(150, 255, 150);
-const MAX_TEXT_COLOR: Color32 = Color32::from_rgb(255, 100, 200);
-const CAUTION_TEXT_LIGHT_COLOR: Color32 = Color32::from_rgb(255, 220, 120);
+use crate::cards::{self, CardRate, LAPS_LEFT_SIZE_TAB};
+use crate::overlay::laps_remaining_text;
+use crate::strategy::StrategyOutcome;
+use crate::ui::paint::{Anchor, Painter, edges, pt, rect};
+use crate::ui::plot::{self, Marker, Plot, Series};
+use crate::ui::{
+    self, AVG_COLOR, CAUTION_TEXT_COLOR, CardFill, Color, GRAY, HEADER_TEXT_COLOR, LOW_COLOR,
+    MAX_COLOR, PIT_COLOR, PUSH_COLOR, RED, WHITE, num, text,
+};
 
-const SUCCESS_BORDER_COLOR: Color32 = Color32::from_rgb(100, 255, 120);
-const CAUTION_BORDER_COLOR: Color32 = Color32::from_rgb(255, 200, 50);
+const FILL: CardFill = CardFill::Opaque;
 
-const FUEL_LEVEL_BAR_COLOR: Color32 = Color32::from_rgb(100, 200, 100);
-
-// Fixed layout heights. Each section of this tab keeps its space when it has no data. Thus, when
-// telemetry arrives during a race, the text on the page changes but nothing moves. See the sizing
-// notes in `mod.rs`.
+const WARNING_BACKGROUND_COLOR: Color = Color::rgb(80, 20, 20);
+const CHART_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
+const CHART_STROKE_COLOR: Color = Color::rgb(60, 60, 70);
+const WARNING_TEXT_LIGHT_COLOR: Color = Color::rgb(255, 200, 200);
+const PUSH_TEXT_COLOR: Color = Color::rgb(255, 150, 150);
+const LOW_TEXT_COLOR: Color = Color::rgb(150, 255, 150);
+const MAX_TEXT_COLOR: Color = Color::rgb(255, 100, 200);
+const CAUTION_TEXT_LIGHT_COLOR: Color = Color::rgb(255, 220, 120);
+const SUCCESS_BORDER_COLOR: Color = Color::rgb(100, 255, 120);
+const CAUTION_BORDER_COLOR: Color = Color::rgb(255, 200, 50);
+const FUEL_LEVEL_BAR_COLOR: Color = Color::rgb(100, 200, 100);
+const LAP_PROGRESS_BAR_COLOR: Color = Color::rgb(100, 150, 255);
+const PLOT_DARK_PUSH_COLOR: Color = Color::rgb(80, 25, 25);
+const PLOT_DARK_LOW_COLOR: Color = Color::rgb(30, 80, 35);
 
 /// The lapped driver warning. The space is kept also when the car is on the lead lap.
 const LAPS_DOWN_WARNING_HEIGHT: f32 = 58.0;
 
-/// The fuel use plot. Its "waiting for lap data" placeholder has the same height.
-const CHART_HEIGHT: f32 = 220.0;
+/// The fuel use chart. Its "waiting for lap data" placeholder has the same height.
+const CHART_HEIGHT: f32 = 280.0;
 
-/// The bottom row of panels (stint timeline and lap table). The height is fixed and does not come
-/// from `available_height`, so that height changes in the sections above do not change it.
+/// The bottom row of panels (stint timeline and lap table).
 const BOTTOM_PANEL_HEIGHT: f32 = 260.0;
 
-/// Height of the header above the lap table. The table scroll height is the remaining height.
-const TABLE_HEADER_ALLOWANCE: f32 = 40.0;
-const LAP_PROGRESS_BAR_COLOR: Color32 = Color32::from_rgb(100, 150, 255);
+/// Width of the stint timeline panel.
+const TIMELINE_WIDTH: f32 = 800.0;
 
-const PLOT_DARK_PUSH_COLOR: Color32 = Color32::from_rgb(80, 25, 25);
-const PLOT_DARK_LOW_COLOR: Color32 = Color32::from_rgb(30, 80, 35);
-
-const CARD_BACKGROUND_COLOR: Color32 = super::CARD_BACKGROUND_COLOR;
+/// Number of rows in the lap table.
+const LAP_TABLE_ROWS: usize = 20;
 
 /// One strategy row in the stint timeline.
-struct StintRow {
-    label: String,
-    fuel_per_lap: f32,
-    color: Color32,
+#[derive(Clone, Debug)]
+pub struct StintRow {
+    pub label: String,
+    pub fuel_per_lap: f32,
+    pub color: Color,
     /// The lap of each pit stop, in sequence.
-    pit_laps: Vec<i32>,
-    stops: i32,
-    can_finish: bool,
+    pub pit_laps: Vec<i32>,
+    pub stops: i32,
+    pub can_finish: bool,
     /// The lap range in which the first stop can move, if there is one.
-    window: Option<(i32, i32)>,
+    pub window: Option<(i32, i32)>,
     /// True for the calculated budget row: the highest fuel rate that keeps the plan. The chart
     /// shows it as a target, not as a strategy that you use.
-    is_budget: bool,
+    pub is_budget: bool,
 }
 
-/// Stint timeline: the pit laps for each fuel strategy.
-///
-/// The driver usually wants to know how much more pace is possible before it costs a stop. The
-/// answer is a comparison between rows. On a shared lap axis, the answer is the row where the
-/// number of segments changes. This is easier to see than in a column of stop counts.
-fn render_stint_timeline(ui: &mut egui::Ui, rows: &[StintRow], total_laps: i32, current_lap: f32) {
-    use egui::{Align2, FontId, Rect, Sense, Stroke, Vec2, pos2};
+/// The text at the end of a stint timeline row: the stop count, which the driver compares.
+pub fn stops_text(can_finish: bool, stops: i32) -> String {
+    match (can_finish, stops) {
+        (false, _) => "—".to_string(),
+        (true, 0) => "NO STOP".to_string(),
+        (true, 1) => "1 STOP".to_string(),
+        (true, n) => format!("{n} STOPS"),
+    }
+}
 
-    if total_laps <= 0 {
-        return;
+/// The step between two lap ticks: approximately 8 ticks, with steps of 1, 2, 5, 10, 20, 25, 50
+/// or 100 laps.
+pub fn lap_tick_step(total_laps: i32) -> i32 {
+    let step = (total_laps as f32 / 8.0).ceil().max(1.0) as i32;
+    [1, 2, 5, 10, 20, 25, 50, 100]
+        .into_iter()
+        .find(|s| *s >= step)
+        .unwrap_or(step)
+}
+
+/// The stint lengths of a row: from the current position to each pit lap, and then to the flag.
+pub fn stint_edges(current_lap: f32, pit_laps: &[i32], total_laps: i32) -> Vec<f32> {
+    std::iter::once(current_lap)
+        .chain(pit_laps.iter().map(|l| *l as f32))
+        .chain(std::iter::once(total_laps as f32))
+        .collect()
+}
+
+/// The use marker of a lap in the lap table, from the strategies that count it.
+pub fn use_marker(is_avg: bool, is_push: bool, is_low: bool) -> &'static str {
+    match (is_avg, is_push, is_low) {
+        (true, true, false) => "AVG+PUSH",
+        (true, false, true) => "AVG+LOW",
+        (true, false, false) => "AVG",
+        (false, true, false) => "PUSH",
+        (false, false, true) => "LOW",
+        _ => "",
+    }
+}
+
+pub fn render(
+    state: &AppState,
+    sim_results: Option<&[SimulationResult; 4]>,
+    extra_liters: f32,
+    fuel_tank_pct: Option<f32>,
+) -> impl IntoElement {
+    let total_laps = state.get_effective_total_laps();
+    let fuel_capacity =
+        checking_fuel::get_effective_fuel_capacity(state.get_fuel_capacity(), fuel_tank_pct);
+    let analysis = crate::strategy::analyze(state, extra_liters, fuel_capacity);
+    let rates = crate::strategy::Rates::from_state(state, total_laps);
+    let outcome = |label: &str| analysis.outcomes.iter().find(|o| o.label == label);
+    let outcomes = [
+        outcome("LOW"),
+        outcome("AVG"),
+        outcome("PUSH"),
+        outcome("MAX"),
+    ];
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(render_status_cards(
+            state,
+            total_laps,
+            fuel_capacity,
+            &CardRate::from_analysis(&analysis),
+        ))
+        .child(render_strategy_cards(outcomes, extra_liters))
+        .child(render_fuel_rates(&rates, total_laps))
+        .child(ui::reserved_row(
+            LAPS_DOWN_WARNING_HEIGHT,
+            (state.laps_down > 0)
+                .then(|| render_laps_down_warning(state.laps_down, analysis.laps_to_go)),
+        ))
+        .child(render_fuel_chart(state, &rates, total_laps))
+        .child(
+            div()
+                .flex()
+                .gap(px(12.0))
+                .h(px(BOTTOM_PANEL_HEIGHT))
+                .child(div().w(px(TIMELINE_WIDTH)).flex().flex_col().children(
+                    render_timeline_panel(
+                        state,
+                        &analysis,
+                        outcomes,
+                        sim_results,
+                        fuel_capacity,
+                        extra_liters,
+                    ),
+                ))
+                .child(render_lap_table(state, total_laps)),
+        )
+}
+
+fn render_status_cards(
+    state: &AppState,
+    total_laps: i32,
+    fuel_capacity: f32,
+    rates: &[CardRate; 4],
+) -> Div {
+    let fuel_level = state.latest_frame.fuel_level;
+    let remaining = (total_laps as f32 - state.get_current_lap_fractional()).max(0.0);
+    let progress = state.latest_frame.lap_dist_pct;
+    div()
+        .flex()
+        .gap(px(8.0))
+        .items_start()
+        .child(cards::render_metric_card(
+            "FUEL LEVEL",
+            format!("{fuel_level:.2} L"),
+            WHITE,
+            Some((
+                ui::fraction_of(fuel_level, fuel_capacity),
+                format!("{fuel_level:.1}L / {fuel_capacity:.1}L"),
+                FUEL_LEVEL_BAR_COLOR,
+            )),
+            FILL,
+        ))
+        .child(cards::render_metric_card(
+            "LAPS REMAINING",
+            laps_remaining_text(remaining, total_laps, state.laps_down),
+            WHITE,
+            Some((
+                progress,
+                format!("Lap {:.0}%", progress * 100.0),
+                LAP_PROGRESS_BAR_COLOR,
+            )),
+            FILL,
+        ))
+        .child(cards::render_fuel_to_add_card(
+            state.latest_frame.pit_sv_fuel,
+            fuel_level,
+            fuel_capacity,
+            rates,
+            FILL,
+        ))
+}
+
+/// The four strategy cards. They have their own row, because with the status cards they are wider
+/// than the default window.
+fn render_strategy_cards(outcomes: [Option<&StrategyOutcome>; 4], extra_liters: f32) -> Div {
+    let [low, avg, push, max] = outcomes;
+    div().flex().gap(px(8.0)).children(
+        [
+            ("LAPS LEFT (AVG)", avg, AVG_COLOR, CAUTION_TEXT_COLOR),
+            ("LAPS LEFT (PUSH)", push, PUSH_COLOR, PUSH_TEXT_COLOR),
+            ("LAPS LEFT (LOW)", low, LOW_COLOR, LOW_TEXT_COLOR),
+            ("LAPS LEFT (MAX)", max, MAX_COLOR, MAX_TEXT_COLOR),
+        ]
+        .into_iter()
+        .map(|(label, outcome, color, pit_color)| {
+            ui::frame(FILL.card_background(), Some((2.0, color)), 16.0)
+                .rounded(px(8.0))
+                .child(cards::render_laps_left_card(
+                    label,
+                    outcome,
+                    color,
+                    pit_color,
+                    LAPS_LEFT_SIZE_TAB,
+                    extra_liters,
+                ))
+        }),
+    )
+}
+
+fn render_fuel_rates(rates: &crate::strategy::Rates, total_laps: i32) -> Div {
+    let rate_text = |rate: Option<f32>| rate.map_or("N/A".to_string(), |v| format!("{v:.3}L"));
+    let avg_lap_count = ((total_laps as f32 * 0.10).ceil() as usize).max(5);
+    let short_lap_count = ((total_laps as f32 * 0.05).ceil() as usize).max(3);
+    div()
+        .flex()
+        .gap(px(16.0))
+        .child(text("Fuel/Lap:", 14.0, GRAY))
+        .child(num(
+            format!("LOW: {} ({short_lap_count} laps)", rate_text(rates.low)),
+            14.0,
+            LOW_COLOR,
+        ))
+        .child(num(
+            format!("AVG: {} ({avg_lap_count} laps)", rate_text(rates.avg)),
+            14.0,
+            AVG_COLOR,
+        ))
+        .child(num(
+            format!("PUSH: {} ({short_lap_count} laps)", rate_text(rates.push)),
+            14.0,
+            PUSH_COLOR,
+        ))
+        .child(num(
+            format!("MAX: {} (1 lap)", rate_text(rates.max)),
+            14.0,
+            MAX_COLOR,
+        ))
+}
+
+fn render_laps_down_warning(laps_down: i32, laps_to_go: f32) -> Div {
+    ui::frame(WARNING_BACKGROUND_COLOR, Some((2.0, RED)), 12.0)
+        .rounded(px(8.0))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .child(text("⚠", 24.0, RED))
+        .child(
+            num(
+                format!("DOWN {laps_down} LAP(S) - Race ends when LEADER finishes! ({laps_to_go:.0} laps to go)"),
+                16.0,
+                WARNING_TEXT_LIGHT_COLOR,
+            )
+            .font_weight(FontWeight::BOLD),
+        )
+}
+
+fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_laps: i32) -> Div {
+    let filtered = state.get_filtered_fuel_data();
+    let frame = ui::frame(
+        CHART_BACKGROUND_COLOR,
+        Some((1.0, CHART_STROKE_COLOR)),
+        12.0,
+    )
+    .rounded(px(8.0));
+    if filtered.is_empty() {
+        return frame.child(plot::empty_chart(
+            CHART_HEIGHT,
+            "⏳ Waiting for lap data...",
+        ));
     }
 
-    const LABEL_W: f32 = 96.0;
-    const TRAILER_W: f32 = 86.0;
-    const ROW_H: f32 = 26.0;
-    const BAR_H: f32 = 16.0;
-    const AXIS_H: f32 = 18.0;
-    /// Four rates (LOW, AVG, PUSH, MAX) and the budget row. A row is not drawn when its strategy
-    /// has no outcome. The height uses this constant and not `rows.len()`, so that the chart does
-    /// not grow by one row at a time when data arrives.
-    const MAX_ROWS: usize = 5;
+    let (min_lap, max_lap) = (
+        state.lap_data.first().map_or(1, |l| l.lap_number),
+        state.lap_data.last().map_or(1, |l| l.lap_number),
+    );
+    let flat = |rate: f32| vec![(min_lap as f64, rate as f64), (max_lap as f64, rate as f64)];
+    let mut series = vec![
+        Series::new(
+            "Fuel/Lap",
+            filtered
+                .iter()
+                .map(|(lap, fuel)| (*lap as f64, *fuel as f64))
+                .collect(),
+            GRAY,
+        )
+        .width(2.0),
+    ];
+    for (name, rate, color) in [
+        ("LOW", rates.low, LOW_COLOR),
+        ("AVG", rates.avg, AVG_COLOR),
+        ("PUSH", rates.push, PUSH_COLOR),
+        ("MAX", rates.max, MAX_COLOR),
+    ] {
+        if let Some(rate) = rate {
+            series.push(
+                Series::new(format!("{name} {rate:.3}L"), flat(rate), color)
+                    .width(2.5)
+                    .dashed(),
+            );
+        }
+    }
 
-    let full_w = ui.available_width().min(800.0);
-    let height = MAX_ROWS as f32 * ROW_H + AXIS_H;
-    let (resp, painter) = ui.allocate_painter(Vec2::new(full_w, height), Sense::hover());
-    let origin = resp.rect.min;
+    // The chart does not mark the AVG laps, because there are too many of them.
+    let (_avg_laps, push_laps, low_laps) = state.get_strategy_lap_assignments(total_laps);
+    let marker = |lap: &i32, color: Color| Marker {
+        x: *lap as f64,
+        color,
+        width: 3.0,
+    };
+    let markers = push_laps
+        .iter()
+        .map(|lap| marker(lap, PLOT_DARK_PUSH_COLOR))
+        .chain(low_laps.iter().map(|lap| marker(lap, PLOT_DARK_LOW_COLOR)))
+        .chain(
+            state
+                .get_pit_stop_laps()
+                .iter()
+                .map(|lap| marker(lap, PIT_COLOR)),
+        )
+        .collect();
 
-    let track_x0 = origin.x + LABEL_W;
-    let track_w = (full_w - LABEL_W - TRAILER_W).max(10.0);
-    // Lap number to x. The axis is for the full race, and all rows use it. The chart is only useful
-    // with one shared axis.
+    frame
+        .child(ui::heading("📈 FUEL USAGE PER LAP", 16.0, HEADER_TEXT_COLOR).mb(px(4.0)))
+        .child(
+            Plot {
+                series,
+                markers,
+                ..Plot::default()
+            }
+            .render(CHART_HEIGHT),
+        )
+}
+
+fn render_timeline_panel(
+    state: &AppState,
+    analysis: &crate::strategy::StrategyAnalysis,
+    outcomes: [Option<&StrategyOutcome>; 4],
+    sim_results: Option<&[SimulationResult; 4]>,
+    fuel_capacity: f32,
+    extra_liters: f32,
+) -> Option<Div> {
+    let total_laps = state.get_effective_total_laps();
+    let has_avg = outcomes[1].is_some();
+    if state.current_lap <= 0 || !has_avg || total_laps <= 0 {
+        return None;
+    }
+    let current_fuel = state.latest_frame.fuel_level;
+    let current_lap = state.get_current_lap_fractional();
+    let simulate = |rate: f32| {
+        checking_fuel::simulate_race_strategy(
+            current_fuel,
+            current_lap,
+            total_laps,
+            rate,
+            fuel_capacity,
+        )
+    };
+
+    // One row for each fuel rate, and the calculated budget row. All values come from the outcomes,
+    // so that the chart agrees with the cards above it.
+    let mut rows: Vec<StintRow> = [
+        ("LOW", LOW_COLOR),
+        ("AVG", AVG_COLOR),
+        ("PUSH", PUSH_COLOR),
+        ("MAX", MAX_COLOR),
+    ]
+    .into_iter()
+    .enumerate()
+    .filter_map(|(i, (name, color))| {
+        let o = outcomes[i]?;
+        // The cached simulation of the frame is for the same four rates.
+        let sim = sim_results.map_or_else(|| simulate(o.fuel_per_lap), |cached| cached[i].clone());
+        let window =
+            crate::strategy::compute_pit_window(state, o.fuel_per_lap, fuel_capacity, extra_liters)
+                .map(|w| (w.earliest_lap, w.latest_lap));
+        Some(StintRow {
+            label: name.to_string(),
+            fuel_per_lap: o.fuel_per_lap,
+            color,
+            pit_laps: sim.pit_details.iter().map(|(lap, _)| *lap).collect(),
+            stops: sim.num_stops,
+            can_finish: sim.can_finish,
+            window,
+            is_budget: false,
+        })
+    })
+    .collect();
+
+    // The budget row: the highest fuel rate that keeps the reference stop count. All pace between
+    // AVG and this rate costs no extra stop.
+    if let Some(budget) = analysis.max_sustainable.as_ref() {
+        let sim = simulate(budget.fuel_per_lap);
+        rows.push(StintRow {
+            // The name shows what the value is: a real limit, or the highest rate that a driver can
+            // hold when the real limit is too high.
+            label: if budget.unconstrained {
+                "MAX SAFE"
+            } else {
+                "BUDGET"
+            }
+            .to_string(),
+            fuel_per_lap: budget.fuel_per_lap,
+            color: CAUTION_TEXT_LIGHT_COLOR,
+            pit_laps: sim.pit_details.iter().map(|(lap, _)| *lap).collect(),
+            stops: sim.num_stops,
+            can_finish: sim.can_finish,
+            window: None,
+            is_budget: true,
+        });
+    }
+
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(ui::heading(
+                format!("STINT TIMELINE ({fuel_capacity:.1}L tank)"),
+                16.0,
+                HEADER_TEXT_COLOR,
+            ))
+            .child(
+                div().w_full().h(px(TIMELINE_HEIGHT)).child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            paint_stint_timeline(
+                                &mut Painter::new(window, cx),
+                                edges(bounds),
+                                &rows,
+                                total_laps,
+                                current_lap,
+                            )
+                        },
+                    )
+                    .size_full(),
+                ),
+            ),
+    )
+}
+
+const TIMELINE_LABEL_W: f32 = 96.0;
+const TIMELINE_TRAILER_W: f32 = 86.0;
+const TIMELINE_ROW_H: f32 = 26.0;
+const TIMELINE_BAR_H: f32 = 16.0;
+const TIMELINE_AXIS_H: f32 = 18.0;
+/// Four rates (LOW, AVG, PUSH, MAX) and the budget row. The height uses this constant and not the
+/// number of rows, so that the chart does not grow by one row at a time when data arrives.
+const TIMELINE_MAX_ROWS: usize = 5;
+const TIMELINE_HEIGHT: f32 = TIMELINE_MAX_ROWS as f32 * TIMELINE_ROW_H + TIMELINE_AXIS_H;
+
+/// Stint timeline: the pit laps for each fuel strategy on a shared lap axis.
+///
+/// The driver usually wants to know how much more pace is possible before it costs a stop. On a
+/// shared lap axis, the answer is the row where the number of segments changes.
+fn paint_stint_timeline(
+    painter: &mut Painter,
+    (left, top, right, _bottom): (f32, f32, f32, f32),
+    rows: &[StintRow],
+    total_laps: i32,
+    current_lap: f32,
+) {
+    let full_w = (right - left).min(TIMELINE_WIDTH);
+    let track_x0 = left + TIMELINE_LABEL_W;
+    let track_w = (full_w - TIMELINE_LABEL_W - TIMELINE_TRAILER_W).max(10.0);
     let lap_x = |lap: f32| track_x0 + track_w * (lap / total_laps as f32).clamp(0.0, 1.0);
-
-    let font = FontId::proportional(11.0);
-    let dim = Color32::from_rgb(120, 120, 135);
+    let dim = Color::rgb(120, 120, 135);
 
     for (i, row) in rows.iter().enumerate() {
-        let y = origin.y + i as f32 * ROW_H;
-        let mid = y + ROW_H * 0.5;
-
-        // Label column: the name and its fuel rate.
+        let y = top + i as f32 * TIMELINE_ROW_H;
+        let mid = y + TIMELINE_ROW_H * 0.5;
         painter.text(
-            pos2(origin.x, mid),
-            Align2::LEFT_CENTER,
-            &row.label,
-            font.clone(),
+            pt(left, mid),
+            Anchor::LeftCenter,
+            row.label.clone(),
+            11.0,
             row.color,
         );
         painter.text(
-            pos2(origin.x + LABEL_W - 8.0, mid),
-            Align2::RIGHT_CENTER,
+            pt(left + TIMELINE_LABEL_W - 8.0, mid),
+            Anchor::RightCenter,
             format!("{:.3}", row.fuel_per_lap),
-            font.clone(),
+            11.0,
             dim,
         );
 
-        let bar_top = mid - BAR_H * 0.5;
-
+        let bar_top = mid - TIMELINE_BAR_H * 0.5;
         // The pit window, shaded behind the stints: the range in which the first stop can move if
         // there is a caution.
         if let Some((from, to)) = row.window {
             let (x0, x1) = (lap_x(from as f32), lap_x(to as f32));
             if x1 - x0 >= 1.0 {
                 painter.rect_filled(
-                    Rect::from_min_max(pos2(x0, y + 1.0), pos2(x1, y + ROW_H - 1.0)),
+                    rect(x0, y + 1.0, x1, y + TIMELINE_ROW_H - 1.0),
                     2.0,
-                    row.color.gamma_multiply(0.18),
+                    row.color.faded(0.18),
                 );
             }
         }
 
         if !row.can_finish {
-            // No stints to draw: the plan does not get to the flag.
             painter.rect_filled(
-                Rect::from_min_max(
-                    pos2(track_x0, bar_top),
-                    pos2(track_x0 + track_w, bar_top + BAR_H),
+                rect(
+                    track_x0,
+                    bar_top,
+                    track_x0 + track_w,
+                    bar_top + TIMELINE_BAR_H,
                 ),
                 3.0,
                 WARNING_BACKGROUND_COLOR,
             );
             painter.text(
-                pos2(track_x0 + track_w * 0.5, mid),
-                Align2::CENTER_CENTER,
+                pt(track_x0 + track_w * 0.5, mid),
+                Anchor::CenterCenter,
                 "CANNOT FINISH",
-                font.clone(),
+                11.0,
                 WARNING_TEXT_LIGHT_COLOR,
             );
         } else {
-            // Stint segments: from the current position to each pit lap, and then to the flag.
-            let mut edges = vec![current_lap];
-            edges.extend(row.pit_laps.iter().map(|l| *l as f32));
-            edges.push(total_laps as f32);
-
+            let edges = stint_edges(current_lap, &row.pit_laps, total_laps);
             for pair in edges.windows(2) {
-                let (x0, x1) = (lap_x(pair[0]), lap_x(pair[1]));
-                // A gap of 1 px at each pit lap shows the stints as separate segments, without a
-                // divider line.
-                let seg =
-                    Rect::from_min_max(pos2(x0 + 1.0, bar_top), pos2(x1 - 1.0, bar_top + BAR_H));
-                if seg.width() <= 0.0 {
+                // A gap of 1 px at each pit lap shows the stints as separate segments.
+                let (x0, x1) = (lap_x(pair[0]) + 1.0, lap_x(pair[1]) - 1.0);
+                if x1 <= x0 {
                     continue;
                 }
-                let fill = if row.is_budget {
-                    row.color.gamma_multiply(0.35)
-                } else {
-                    row.color.gamma_multiply(0.75)
-                };
-                painter.rect_filled(seg, 3.0, fill);
-
-                // Stint length in laps. It shows in the segment if it fits.
-                let laps = pair[1] - pair[0];
-                if seg.width() > 34.0 {
+                let fill = row.color.faded(if row.is_budget { 0.35 } else { 0.75 });
+                painter.rect_filled(rect(x0, bar_top, x1, bar_top + TIMELINE_BAR_H), 3.0, fill);
+                if x1 - x0 > 34.0 {
                     painter.text(
-                        seg.center(),
-                        Align2::CENTER_CENTER,
-                        format!("{:.0}", laps),
-                        font.clone(),
-                        Color32::from_rgb(20, 20, 25),
+                        pt((x0 + x1) / 2.0, mid),
+                        Anchor::CenterCenter,
+                        format!("{:.0}", pair[1] - pair[0]),
+                        11.0,
+                        Color::rgb(20, 20, 25),
                     );
                 }
             }
-
-            // Pit markers at the stint boundaries.
             for lap in &row.pit_laps {
                 let x = lap_x(*lap as f32);
-                painter.line_segment(
-                    [pos2(x, bar_top - 3.0), pos2(x, bar_top + BAR_H + 3.0)],
-                    Stroke::new(2.0_f32, CAUTION_BORDER_COLOR),
+                painter.line(
+                    pt(x, bar_top - 3.0),
+                    pt(x, bar_top + TIMELINE_BAR_H + 3.0),
+                    2.0,
+                    CAUTION_BORDER_COLOR,
                 );
             }
         }
 
-        // At the end of the row: the stop count, which the driver compares.
-        let stops_text = if !row.can_finish {
-            "—".to_string()
-        } else if row.stops == 0 {
-            "NO STOP".to_string()
-        } else if row.stops == 1 {
-            "1 STOP".to_string()
-        } else {
-            format!("{} STOPS", row.stops)
-        };
         painter.text(
-            pos2(track_x0 + track_w + 8.0, mid),
-            Align2::LEFT_CENTER,
-            stops_text,
-            font.clone(),
+            pt(track_x0 + track_w + 8.0, mid),
+            Anchor::LeftCenter,
+            stops_text(row.can_finish, row.stops),
+            11.0,
             row.color,
         );
     }
 
-    // Lap axis at the bottom, and a mark for the current lap. Its position uses the fixed row count
-    // and not the number of rows drawn, so that it does not move when strategies show or do not
-    // show.
-    let axis_y = origin.y + MAX_ROWS as f32 * ROW_H + 2.0;
-    painter.line_segment(
-        [pos2(track_x0, axis_y), pos2(track_x0 + track_w, axis_y)],
-        Stroke::new(1.0_f32, CHART_STROKE_COLOR),
+    // The axis position uses the fixed row count, so that it does not move when strategies show
+    // or do not show.
+    let axis_y = top + TIMELINE_MAX_ROWS as f32 * TIMELINE_ROW_H + 2.0;
+    painter.line(
+        pt(track_x0, axis_y),
+        pt(track_x0 + track_w, axis_y),
+        1.0,
+        CHART_STROKE_COLOR,
     );
-    // Approximately one tick each 10 laps. On long races the step is larger, so that the ticks do
-    // not overlap.
-    let step = (total_laps as f32 / 8.0).ceil().max(1.0) as i32;
-    let step = [1, 2, 5, 10, 20, 25, 50, 100]
-        .into_iter()
-        .find(|s| *s >= step)
-        .unwrap_or(step);
-    let mut lap = 0;
-    while lap <= total_laps {
+    let step = lap_tick_step(total_laps) as usize;
+    for lap in (0..=total_laps.max(0)).step_by(step.max(1)) {
         let x = lap_x(lap as f32);
-        painter.line_segment(
-            [pos2(x, axis_y), pos2(x, axis_y + 3.0)],
-            Stroke::new(1.0_f32, CHART_STROKE_COLOR),
-        );
+        painter.line(pt(x, axis_y), pt(x, axis_y + 3.0), 1.0, CHART_STROKE_COLOR);
         painter.text(
-            pos2(x, axis_y + 5.0),
-            Align2::CENTER_TOP,
-            format!("{lap}"),
-            FontId::proportional(9.0),
+            pt(x, axis_y + 5.0),
+            Anchor::CenterTop,
+            lap.to_string(),
+            9.0,
             dim,
         );
-        lap += step;
     }
     let cx = lap_x(current_lap);
-    painter.line_segment(
-        [pos2(cx, origin.y), pos2(cx, axis_y)],
-        Stroke::new(1.0_f32, SUCCESS_BORDER_COLOR),
-    );
+    painter.line(pt(cx, top), pt(cx, axis_y), 1.0, SUCCESS_BORDER_COLOR);
 }
 
-pub fn render_fuel_tab(
-    ui: &mut egui::Ui,
-    state: &AppState,
-    sim_results: Option<&[super::CachedSimResult; 4]>, // [LOW, AVG, PUSH, MAX]
-    extra_liters: f32,
-    fuel_tank_pct: Option<f32>,
-) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            // FUEL TAB CONTENT
-            //
-            // All fuel and pit calculations come from `strategy::analyze`. The overlays use the
-            // same function. Read the values from `analysis`, and do not calculate them again
-            // here.
-            let laps_down = state.laps_down;
-            let pit_sv_fuel = state.latest_frame.pit_sv_fuel;
-            let total_laps = state.get_effective_total_laps();
+fn render_lap_table(state: &AppState, total_laps: i32) -> Div {
+    let panel = div().w(px(400.0)).flex().flex_col().gap(px(4.0));
+    if state.lap_data.is_empty() {
+        return panel;
+    }
+    let (avg_laps, push_laps, low_laps) = state.get_strategy_lap_assignments(total_laps);
+    let is_used =
+        |lap: i32| avg_laps.contains(&lap) || push_laps.contains(&lap) || low_laps.contains(&lap);
+    let mut laps: Vec<_> = state
+        .lap_data
+        .iter()
+        .filter(|lap| is_used(lap.lap_number))
+        .collect();
+    let skip = laps.len().saturating_sub(LAP_TABLE_ROWS);
+    laps.drain(..skip);
 
-            let fuel_capacity =
-                super::get_effective_fuel_capacity(state.get_fuel_capacity(), fuel_tank_pct);
-            let analysis = crate::strategy::analyze(state, extra_liters, fuel_capacity);
+    let row = |cells: [Div; 4]| {
+        let [a, b, c, d] = cells;
+        div()
+            .flex()
+            .h(px(20.0))
+            .child(a.w(px(60.0)))
+            .child(b.w(px(80.0)))
+            .child(c.w(px(80.0)))
+            .child(d.flex_1())
+    };
+    let header = row(["Lap", "Fuel (L)", "Flags", "Use"].map(|h| ui::heading(h, 14.0, WHITE)));
+    let body = laps.into_iter().enumerate().map(|(i, lap)| {
+        let is_avg = avg_laps.contains(&lap.lap_number);
+        let is_push = push_laps.contains(&lap.lap_number);
+        let is_low = low_laps.contains(&lap.lap_number);
+        let color = if is_push {
+            PUSH_COLOR
+        } else if is_avg {
+            AVG_COLOR
+        } else if is_low {
+            LOW_COLOR
+        } else {
+            WHITE
+        };
+        let flag = if lap.green_flag_count > lap.yellow_flag_count {
+            "Green"
+        } else {
+            "Yellow"
+        };
+        row([
+            num(lap.lap_number.to_string(), 14.0, color),
+            num(format!("{:.3}", lap.fuel_used), 14.0, color),
+            text(flag, 14.0, color),
+            text(use_marker(is_avg, is_push, is_low), 14.0, color),
+        ])
+        .when(i % 2 == 1, |r| r.bg(Color::gray(255).faded(0.04)))
+    });
 
-            let rates = crate::strategy::Rates::from_state(state, total_laps);
-            let avg_10_green = rates.avg;
-            let avg_5_push = rates.push;
-            let low_5_green = rates.low;
-            let max_single = rates.max;
+    panel
+        .child(ui::heading(
+            format!("📋 RECENT FUEL USAGE (Last {LAP_TABLE_ROWS} Strategy Laps)"),
+            16.0,
+            HEADER_TEXT_COLOR,
+        ))
+        .child(header)
+        .children(body)
+}
 
-            // Outcome for each strategy, found by the labels that `analyze` sets. `None` when the
-            // estimate has no data.
-            let outcome = |label: &str| analysis.outcomes.iter().find(|o| o.label == label);
-            let out_low = outcome("LOW");
-            let out_avg = outcome("AVG");
-            let out_push = outcome("PUSH");
-            let out_max = outcome("MAX");
+use gpui::prelude::FluentBuilder as _;
 
-            // Lap counts for the display.
-            let avg_lap_count = ((total_laps as f32 * 0.10).ceil() as usize).max(5);
-            let push_lap_count = ((total_laps as f32 * 0.05).ceil() as usize).max(3);
-            let low_lap_count = ((total_laps as f32 * 0.05).ceil() as usize).max(3);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
 
-            // Calculate the remaining laps outside the closure.
-            let avg_str = avg_10_green.map_or("N/A".to_string(), |v| format!("{:.3}L", v));
-            let push_str = avg_5_push.map_or("N/A".to_string(), |v| format!("{:.3}L", v));
-            let low_str = low_5_green.map_or("N/A".to_string(), |v| format!("{:.3}L", v));
-            let max_str = max_single.map_or("N/A".to_string(), |v| format!("{:.3}L", v));
+    #[test]
+    fn stops_text_covers_each_count() {
+        assert_eq!(stops_text(false, 2), "—");
+        assert_eq!(stops_text(true, 0), "NO STOP");
+        assert_eq!(stops_text(true, 1), "1 STOP");
+        assert_eq!(stops_text(true, 3), "3 STOPS");
+    }
 
-            let laps_to_go = analysis.laps_to_go;
+    #[test]
+    fn lap_tick_step_gives_round_steps() {
+        assert_eq!(lap_tick_step(8), 1);
+        assert_eq!(lap_tick_step(30), 5);
+        assert_eq!(lap_tick_step(100), 20);
+        assert_eq!(lap_tick_step(200), 25);
+        assert_eq!(lap_tick_step(2000), 250);
+    }
 
+    #[test]
+    fn stint_edges_go_from_now_to_the_flag() {
+        assert_eq!(stint_edges(3.5, &[10, 20], 30), vec![3.5, 10.0, 20.0, 30.0]);
+        assert_eq!(stint_edges(3.5, &[], 30), vec![3.5, 30.0]);
+    }
 
-            // Current status cards in a grid.
-            //
-            // All cards are in one row that does not wrap. Here `horizontal_wrapped` does not break
-            // between children with a fixed size. It makes all of them as tall as the tallest one.
-            // Thus the seven cards have sizes that fit together in the default window width of 1400
-            // px.
-            ui.horizontal(|ui| {
-                // Fuel Level card.
-                let fuel_pct = if fuel_capacity > 0.0 {
-                    (state.latest_frame.fuel_level / fuel_capacity).min(1.0)
-                } else {
-                    0.0
-                };
-                super::render_metric_card(
-                    ui,
-                    "FUEL LEVEL",
-                    format!("{:.2} L", state.latest_frame.fuel_level),
-                    Color32::WHITE,
-                    Some((
-                        fuel_pct,
-                        format!(
-                            "{:.1}L / {:.1}L",
-                            state.latest_frame.fuel_level, fuel_capacity
-                        ),
-                        FUEL_LEVEL_BAR_COLOR,
-                    )),
-                );
+    #[test]
+    fn use_marker_names_the_strategies() {
+        assert_eq!(use_marker(true, true, false), "AVG+PUSH");
+        assert_eq!(use_marker(true, false, true), "AVG+LOW");
+        assert_eq!(use_marker(false, false, true), "LOW");
+        assert_eq!(use_marker(false, false, false), "");
+    }
 
-                ui.add_space(8.0);
-
-                // Laps Remaining (fractional).
-                let current_lap_fractional = state.get_current_lap_fractional();
-                let laps_remaining_fractional =
-                    (total_laps as f32 - current_lap_fractional).max(0.0);
-                let lap_progress = state.latest_frame.lap_dist_pct;
-                super::render_metric_card(
-                    ui,
-                    "LAPS REMAINING",
-                    if state.laps_down > 0 {
-                        format!(
-                            "{:.2} / {} (-{})",
-                            laps_remaining_fractional, total_laps, state.laps_down
-                        )
-                    } else {
-                        format!("{:.2} / {}", laps_remaining_fractional, total_laps)
-                    },
-                    Color32::WHITE,
-                    Some((
-                        lap_progress,
-                        format!("Lap {:.0}%", lap_progress * 100.0),
-                        LAP_PROGRESS_BAR_COLOR,
-                    )),
-                );
-
-                ui.add_space(8.0);
-
-                // Fuel to Add.
-                super::render_fuel_to_add_card(
-                    ui,
-                    pit_sv_fuel,
-                    state.latest_frame.fuel_level,
-                    fuel_capacity,
-                    &super::CardRate::from_analysis(&analysis),
-                );
-
-            });
-
-            ui.add_space(8.0);
-
-            // The four strategy cards have a separate row. When each card is wide enough for its
-            // longest line, the seven cards together are wider than the default window. In one row,
-            // the last card was clipped, or with `horizontal_wrapped` all cards became taller.
-            ui.horizontal(|ui| {
-                // One function makes the four cards. The overlay LAPS LEFT cards use a different
-                // function, because they show the fuel margin and do not show the pit line.
-                for (label, outcome, color, pit_color) in [
-                    ("LAPS LEFT (AVG)", out_avg, AVG_COLOR, CAUTION_TEXT_COLOR),
-                    ("LAPS LEFT (PUSH)", out_push, PUSH_COLOR, PUSH_TEXT_COLOR),
-                    ("LAPS LEFT (LOW)", out_low, LOW_COLOR, LOW_TEXT_COLOR),
-                    ("LAPS LEFT (MAX)", out_max, MAX_COLOR, MAX_TEXT_COLOR),
-                ] {
-                    ui.add_space(8.0);
-                    egui::Frame::none()
-                        .fill(CARD_BACKGROUND_COLOR)
-                        .rounding(8.0)
-                        .inner_margin(16.0)
-                        .stroke(egui::Stroke::new(2.0_f32, color))
-                        .show(ui, |ui| {
-                            super::render_laps_left_card(
-                                ui,
-                                label,
-                                outcome,
-                                color,
-                                pit_color,
-                                super::LAPS_LEFT_SIZE_TAB,
-                                extra_liters,
-                            );
-                        });
-                }
-            });
-
-            ui.add_space(8.0);
-
-            // Fuel rates with lap counts.
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Fuel/Lap:").size(14.0).color(Color32::GRAY));
-                // Each value is monospace, so that when a rate changes or a lap count gets one more
-                // digit, the items on its right do not move.
-                for (text, color) in [
-                    (
-                        format!("LOW: {low_str} ({low_lap_count} laps)"),
-                        LOW_COLOR,
-                    ),
-                    (
-                        format!("AVG: {avg_str} ({avg_lap_count} laps)"),
-                        AVG_COLOR,
-                    ),
-                    (
-                        format!("PUSH: {push_str} ({push_lap_count} laps)"),
-                        PUSH_COLOR,
-                    ),
-                    (format!("MAX: {max_str} (1 lap)"), MAX_COLOR),
-                ] {
-                    ui.add_space(8.0);
-                    ui.label(super::num(text, 14.0, color));
-                }
-            });
-
-            ui.add_space(12.0);
-
-            // Warning for lapped drivers. The row keeps its space also when the car is on the lead
-            // lap. Thus, when the warning shows during a race, the sections below do not move.
-            super::reserved_row(ui, LAPS_DOWN_WARNING_HEIGHT, |ui| {
-                if laps_down > 0 {
-                    egui::Frame::none()
-                        .fill(WARNING_BACKGROUND_COLOR)
-                        .rounding(8.0)
-                        .inner_margin(12.0)
-                        .stroke(egui::Stroke::new(2.0_f32, Color32::RED))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("⚠").size(24.0).color(Color32::RED));
-                                ui.label(
-                                    super::num(
-                                        format!(
-                                    "DOWN {laps_down} LAP(S) - Race ends when LEADER finishes! ({laps_to_go:.0} laps to go)"
-                                        ),
-                                        16.0,
-                                        WARNING_TEXT_LIGHT_COLOR,
-                                    )
-                                    .strong(),
-                                );
-                            });
-                        });
-                }
-            });
-            ui.add_space(8.0);
-
-            // Fuel use chart.
-            let filtered_lap_data = state.get_filtered_fuel_data();
-            if !filtered_lap_data.is_empty() {
-                egui::Frame::none()
-                    .fill(CHART_BACKGROUND_COLOR)
-                    .rounding(8.0)
-                    .inner_margin(12.0)
-                    .stroke(egui::Stroke::new(1.0_f32, CHART_STROKE_COLOR))
-                    .show(ui, |ui| {
-                        ui.set_min_height(CHART_HEIGHT);
-                        ui.label(
-                            RichText::new("📈 FUEL USAGE PER LAP")
-                                .size(16.0)
-                                .strong()
-                                .color(HEADER_TEXT_COLOR),
-                        );
-                        ui.add_space(4.0);
-
-                        let points: PlotPoints = filtered_lap_data
-                            .iter()
-                            .map(|(lap, fuel)| [*lap as f64, *fuel as f64])
-                            .collect();
-
-                        let line = Line::new(points)
-                            .color(Color32::GRAY)
-                            .width(2.0_f32)
-                            .name("Fuel/Lap");
-
-                        Plot::new("fuel_plot")
-                            .height(280.0)
-                            .legend(
-                                egui_plot::Legend::default().position(egui_plot::Corner::LeftTop),
-                            )
-                            .show_axes([true, true])
-                            .show_grid([true, true])
-                            .x_axis_formatter(|val, _range| format!("{}", val.value as i32))
-                            .show(ui, |plot_ui| {
-                                // Main fuel line.
-                                plot_ui.line(line);
-
-                                // Get the lap range one time, and not 4 times.
-                                let (min_lap, max_lap) = if !state.lap_data.is_empty() {
-                                    (
-                                        state.lap_data.first().map(|l| l.lap_number).unwrap_or(1),
-                                        state.lap_data.last().map(|l| l.lap_number).unwrap_or(1),
-                                    )
-                                } else {
-                                    (1, 1)
-                                };
-
-                                // Strategy lines.
-                                if let Some(low) = low_5_green {
-                                    let low_points: PlotPoints = vec![
-                                        [min_lap as f64, low as f64],
-                                        [max_lap as f64, low as f64],
-                                    ]
-                                    .into();
-                                    plot_ui.line(
-                                        Line::new(low_points)
-                                            .color(LOW_COLOR)
-                                            .width(2.5_f32)
-                                            .style(egui_plot::LineStyle::dashed_loose())
-                                            .name(format!("LOW {:.3}L", low)),
-                                    );
-                                }
-
-                                if let Some(avg) = avg_10_green {
-                                    let avg_points: PlotPoints = vec![
-                                        [min_lap as f64, avg as f64],
-                                        [max_lap as f64, avg as f64],
-                                    ]
-                                    .into();
-                                    plot_ui.line(
-                                        Line::new(avg_points)
-                                            .color(AVG_COLOR)
-                                            .width(2.5_f32)
-                                            .style(egui_plot::LineStyle::dashed_loose())
-                                            .name(format!("AVG {:.3}L", avg)),
-                                    );
-                                }
-
-                                if let Some(push) = avg_5_push {
-                                    let push_points: PlotPoints = vec![
-                                        [min_lap as f64, push as f64],
-                                        [max_lap as f64, push as f64],
-                                    ]
-                                    .into();
-                                    plot_ui.line(
-                                        Line::new(push_points)
-                                            .color(PUSH_COLOR)
-                                            .width(2.5_f32)
-                                            .style(egui_plot::LineStyle::dashed_loose())
-                                            .name(format!("PUSH {:.3}L", push)),
-                                    );
-                                }
-
-                                if let Some(max) = max_single {
-                                    let max_points: PlotPoints = vec![
-                                        [min_lap as f64, max as f64],
-                                        [max_lap as f64, max as f64],
-                                    ]
-                                    .into();
-                                    plot_ui.line(
-                                        Line::new(max_points)
-                                            .color(MAX_COLOR)
-                                            .width(2.5_f32)
-                                            .style(egui_plot::LineStyle::dashed_loose())
-                                            .name(format!("MAX {:.3}L", max)),
-                                    );
-                                }
-
-                                // Pit stop vertical lines.
-                                let pit_stops = state.get_pit_stop_laps();
-                                for pit_lap in pit_stops {
-                                    plot_ui.vline(
-                                        VLine::new(pit_lap as f64)
-                                            .color(PIT_COLOR)
-                                            .width(3.0_f32)
-                                            .name("⚑ PIT"),
-                                    );
-                                }
-
-                                // Colored markers on the bottom axis for the strategy laps.
-                                let (_avg_laps, push_laps, low_laps) =
-                                    state.get_strategy_lap_assignments(total_laps);
-
-                                // PUSH lap markers on the bottom axis.
-                                for lap in &push_laps {
-                                    let lap_x = *lap as f64;
-                                    // A much darker version of the PUSH color.
-                                    let dark_push = PLOT_DARK_PUSH_COLOR; // Dark red
-                                    plot_ui.vline(
-                                        VLine::new(lap_x).color(dark_push).width(3.0_f32).name(""),
-                                    );
-                                }
-
-                                // The chart does not show the AVG laps, because there are too many
-                                // markers.
-
-                                // LOW lap markers.
-                                for lap in &low_laps {
-                                    let lap_x = *lap as f64;
-                                    // A much darker version of the LOW color.
-                                    let dark_low = PLOT_DARK_LOW_COLOR; // Dark green
-                                    plot_ui.vline(
-                                        VLine::new(lap_x).color(dark_low).width(3.0_f32).name(""),
-                                    );
-                                }
-                            });
-                    });
-            } else {
-                egui::Frame::none()
-                    .fill(CHART_BACKGROUND_COLOR)
-                    .rounding(8.0)
-                    .inner_margin(40.0)
-                    .show(ui, |ui| {
-                        // The same height as the plot, so that the panels below do not move when
-                        // data arrives.
-                        ui.set_min_height(CHART_HEIGHT);
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                RichText::new("⏳ Waiting for lap data...")
-                                    .size(18.0)
-                                    .color(Color32::GRAY),
-                            );
-                        });
-                    });
-            }
-
-            ui.add_space(12.0);
-
-            // Bottom panel: stint timeline (left) and lap table (right). The height is fixed and
-            // does not use `available_height`. `available_height` is measured after all sections
-            // above, so a height change above would change these columns.
-            ui.horizontal(|ui| {
-                // Left panel: stint timeline, with the pit laps for each strategy.
-                ui.vertical(|ui| {
-                    ui.set_width(800.0);
-                    ui.set_height(BOTTOM_PANEL_HEIGHT);
-                    if let (true, Some(_)) = (state.current_lap > 0, avg_10_green) {
-                        ui.label(
-                            RichText::new(format!("STINT TIMELINE ({:.1}L tank)", fuel_capacity))
-                                .size(16.0)
-                                .strong()
-                                .color(HEADER_TEXT_COLOR),
-                        );
-                        ui.add_space(4.0);
-
-                        let current_fuel = state.latest_frame.fuel_level;
-                        let current_lap_fractional = state.get_current_lap_fractional();
-
-                        // One row for each fuel rate, and the calculated budget row. All values
-                        // come from `analysis.outcomes`, so that the chart agrees with the cards
-                        // above it.
-                        let mut rows: Vec<StintRow> = Vec::new();
-                        let colored = [
-                            ("LOW", out_low, LOW_COLOR, 0),
-                            ("AVG", out_avg, AVG_COLOR, 1),
-                            ("PUSH", out_push, PUSH_COLOR, 2),
-                            ("MAX", out_max, MAX_COLOR, 3),
-                        ];
-
-                        for (name, outcome, color, cache_idx) in colored {
-                            let Some(o) = outcome else { continue };
-
-                            // Pit laps for the full race, not only the first stop. A plan with more
-                            // than one stop is the case where the timeline is most useful. Use the
-                            // cached simulation of the frame if there is one, because it is for the
-                            // same four rates.
-                            let sim = match sim_results {
-                                Some(cached) => cached[cache_idx].clone(),
-                                None => checking_fuel::simulate_race_strategy(
-                                    current_fuel,
-                                    current_lap_fractional,
-                                    total_laps,
-                                    o.fuel_per_lap,
-                                    fuel_capacity,
-                                ),
-                            };
-                            let window = crate::strategy::compute_pit_window(
-                                state,
-                                o.fuel_per_lap,
-                                fuel_capacity,
-                                extra_liters,
-                            )
-                            .map(|w| (w.earliest_lap, w.latest_lap));
-
-                            rows.push(StintRow {
-                                label: name.to_string(),
-                                fuel_per_lap: o.fuel_per_lap,
-                                color,
-                                pit_laps: sim.pit_details.iter().map(|(lap, _)| *lap).collect(),
-                                stops: sim.num_stops,
-                                can_finish: sim.can_finish,
-                                window,
-                                is_budget: false,
-                            });
-                        }
-
-                        // The budget row: the highest fuel rate that keeps the reference stop
-                        // count. The driver wants to know this rate. All pace between AVG and this
-                        // rate costs no extra stop.
-                        if let Some(budget) = analysis.max_sustainable.as_ref() {
-                            let sim = checking_fuel::simulate_race_strategy(
-                                current_fuel,
-                                current_lap_fractional,
-                                total_laps,
-                                budget.fuel_per_lap,
-                                fuel_capacity,
-                            );
-                            rows.push(StintRow {
-                                // The name shows what the value is: a real limit, or the highest
-                                // rate that a driver can hold when the real limit is too high.
-                                label: if budget.unconstrained {
-                                    "MAX SAFE".to_string()
-                                } else {
-                                    "BUDGET".to_string()
-                                },
-                                fuel_per_lap: budget.fuel_per_lap,
-                                color: CAUTION_TEXT_LIGHT_COLOR,
-                                pit_laps: sim.pit_details.iter().map(|(lap, _)| *lap).collect(),
-                                stops: sim.num_stops,
-                                can_finish: sim.can_finish,
-                                window: None,
-                                is_budget: true,
-                            });
-                        }
-
-                        render_stint_timeline(ui, &rows, total_laps, current_lap_fractional);
-                    }
-                });
-
-                ui.add_space(12.0);
-
-                // Right panel: lap usage table.
-                ui.vertical(|ui| {
-                    ui.set_width(400.0);
-                    ui.set_height(BOTTOM_PANEL_HEIGHT);
-                    let (avg_laps, push_laps, low_laps) =
-                        state.get_strategy_lap_assignments(total_laps);
-                    if !state.lap_data.is_empty() {
-                        ui.label(
-                            RichText::new("📋 RECENT FUEL USAGE (Last 20 Strategy Laps)")
-                                .size(16.0)
-                                .strong()
-                                .color(HEADER_TEXT_COLOR),
-                        );
-                        ui.add_space(4.0);
-
-                        let mut used_lap_numbers: Vec<i32> = Vec::new();
-                        used_lap_numbers.extend(&avg_laps);
-                        used_lap_numbers.extend(&push_laps);
-                        used_lap_numbers.extend(&low_laps);
-                        used_lap_numbers.sort();
-                        used_lap_numbers.dedup();
-
-                        let laps_to_show: Vec<_> = state
-                            .lap_data
-                            .iter()
-                            .filter(|lap| used_lap_numbers.contains(&lap.lap_number))
-                            .rev()
-                            .take(20)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect();
-
-                        // The height comes from the fixed panel height, so that the table does not
-                        // change size when rows arrive.
-                        let table_height = BOTTOM_PANEL_HEIGHT - TABLE_HEADER_ALLOWANCE;
-
-                        TableBuilder::new(ui)
-                            .striped(true)
-                            .vscroll(true)
-                            .max_scroll_height(table_height)
-                            .column(Column::exact(60.0))
-                            .column(Column::exact(80.0))
-                            .column(Column::exact(80.0))
-                            .column(Column::remainder())
-                            .header(20.0, |mut header| {
-                                header.col(|ui| {
-                                    ui.strong("Lap");
-                                });
-                                header.col(|ui| {
-                                    ui.strong("Fuel (L)");
-                                });
-                                header.col(|ui| {
-                                    ui.strong("Flags");
-                                });
-                                header.col(|ui| {
-                                    ui.strong("Use");
-                                });
-                            })
-                            .body(|mut body| {
-                                for lap in laps_to_show {
-                                    let flag_str = if lap.green_flag_count > lap.yellow_flag_count {
-                                        "Green"
-                                    } else {
-                                        "Yellow"
-                                    };
-
-                                    let is_avg = avg_laps.contains(&lap.lap_number);
-                                    let is_push = push_laps.contains(&lap.lap_number);
-                                    let is_low = low_laps.contains(&lap.lap_number);
-
-                                    let use_marker = match (is_avg, is_push, is_low) {
-                                        (true, true, false) => "AVG+PUSH",
-                                        (true, false, true) => "AVG+LOW",
-                                        (true, false, false) => "AVG",
-                                        (false, true, false) => "PUSH",
-                                        (false, false, true) => "LOW",
-                                        _ => "",
-                                    };
-
-                                    let color = if is_push {
-                                        PUSH_COLOR
-                                    } else if is_avg {
-                                        AVG_COLOR
-                                    } else if is_low {
-                                        LOW_COLOR
-                                    } else {
-                                        Color32::WHITE
-                                    };
-
-                                    body.row(20.0, |mut row| {
-                                        row.col(|ui| {
-                                            ui.colored_label(color, lap.lap_number.to_string());
-                                        });
-                                        row.col(|ui| {
-                                            ui.colored_label(
-                                                color,
-                                                format!("{:.3}", lap.fuel_used),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            ui.colored_label(color, flag_str);
-                                        });
-                                        row.col(|ui| {
-                                            ui.colored_label(color, use_marker);
-                                        });
-                                    });
-                                }
-                            });
-                    }
-                });
-            });
-        }); // End ScrollArea
+    proptest! {
+        #[test]
+        fn lap_tick_step_gives_at_most_nine_ticks_up_to_800_laps(total in 1i32..800) {
+            let step = lap_tick_step(total);
+            prop_assert!(step >= 1);
+            prop_assert!(total / step <= 8, "{total} / {step}");
+        }
+    }
 }

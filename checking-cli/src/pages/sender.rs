@@ -1,324 +1,190 @@
+//! The Sender page: the status of the iRacing sender that runs in this app.
+
 use checking_fuel::{SenderState, SenderStatus};
-use eframe::egui;
-use egui::{Color32, RichText};
+use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
 
-pub fn render_sender_tab(ui: &mut egui::Ui, sender_state: &SenderState) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-    ui.heading(RichText::new("iRacing Sender").size(24.0));
-    ui.add_space(8.0);
+use crate::ui::{self, Color, GRAY, GREEN, LIGHT_GRAY, RED, WHITE, YELLOW, heading, num, text};
 
-    // Connection status card
-    egui::Frame::none()
-        .fill(match &sender_state.status {
-            SenderStatus::Streaming { .. } => Color32::from_rgb(20, 60, 30),
-            SenderStatus::Error(_) => Color32::from_rgb(80, 20, 20),
-            _ => Color32::from_rgb(60, 50, 20),
-        })
-        .rounding(8.0)
-        .inner_margin(16.0)
-        .stroke(egui::Stroke::new(
-            2.0_f32,
-            match &sender_state.status {
-                SenderStatus::Streaming { .. } => Color32::GREEN,
-                SenderStatus::Error(_) => Color32::RED,
-                _ => Color32::YELLOW,
-            },
-        ))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (icon, text, color) = match &sender_state.status {
-                    SenderStatus::Disconnected => (
-                        "⭕",
-                        "Disconnected - Not running".to_string(),
-                        Color32::GRAY,
-                    ),
-                    SenderStatus::ConnectingToIRacing => (
-                        "🔄",
-                        "Connecting to iRacing...".to_string(),
-                        Color32::YELLOW,
-                    ),
-                    SenderStatus::WaitingForSession => (
-                        "⏳",
-                        "Waiting for iRacing session...".to_string(),
-                        Color32::YELLOW,
-                    ),
-                    SenderStatus::ConnectingToReceiver => (
-                        "🔄",
-                        format!(
-                            "Connecting to receiver at {}...",
-                            sender_state.target_address
-                        ),
-                        Color32::YELLOW,
-                    ),
-                    SenderStatus::Streaming { hz, frames_sent } => (
-                        "",
-                        format!("Streaming at {} Hz ({} frames sent)", hz, frames_sent),
-                        Color32::GREEN,
-                    ),
-                    SenderStatus::Error(msg) => ("", format!("Error: {}", msg), Color32::RED),
-                };
+const PANEL_FILL: Color = Color::rgb(40, 40, 50);
+const PANEL_BORDER: Color = Color::rgb(80, 80, 100);
 
-                ui.label(RichText::new(icon).size(28.0).color(color));
-                ui.label(RichText::new(text).size(20.0).strong().color(color));
-            });
-        });
-
-    ui.add_space(16.0);
-
-    // Configuration section
-    egui::Frame::none()
-        .fill(Color32::from_rgb(40, 40, 50))
-        .rounding(8.0)
-        .inner_margin(16.0)
-        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(80, 80, 100)))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("Configuration")
-                    .size(18.0)
-                    .strong()
-                    .color(Color32::from_rgb(200, 200, 220)),
-            );
-            ui.add_space(8.0);
-
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Target Address:")
-                        .size(14.0)
-                        .color(Color32::GRAY),
-                );
-                ui.label(
-                    RichText::new(&sender_state.target_address)
-                        .size(14.0)
-                        .color(Color32::WHITE)
-                        .monospace(),
-                );
-            });
-        });
-
-    ui.add_space(16.0);
-
-    // Status details section
-    egui::Frame::none()
-        .fill(Color32::from_rgb(40, 40, 50))
-        .rounding(8.0)
-        .inner_margin(16.0)
-        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(80, 80, 100)))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("Status Details")
-                    .size(18.0)
-                    .strong()
-                    .color(Color32::from_rgb(200, 200, 220)),
-            );
-            ui.add_space(8.0);
-
-            match &sender_state.status {
-                SenderStatus::Disconnected => {
-                    ui.label(
-                        RichText::new("The sender is not currently running.")
-                            .size(14.0)
-                            .color(Color32::GRAY),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("The application will automatically attempt to connect to iRacing when it's running.")
-                            .size(14.0)
-                            .color(Color32::GRAY),
-                    );
-                }
-                SenderStatus::ConnectingToIRacing => {
-                    ui.label(
-                        RichText::new("Attempting to connect to iRacing shared memory...")
-                            .size(14.0)
-                            .color(Color32::YELLOW),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Make sure iRacing is running and you're in a session.")
-                            .size(14.0)
-                            .color(Color32::GRAY),
-                    );
-                }
-                SenderStatus::WaitingForSession => {
-                    ui.label(
-                        RichText::new("Connected to iRacing, waiting for active session...")
-                            .size(14.0)
-                            .color(Color32::YELLOW),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Join a session or start a test drive to begin streaming telemetry.")
-                            .size(14.0)
-                            .color(Color32::GRAY),
-                    );
-                }
-                SenderStatus::ConnectingToReceiver => {
-                    ui.label(
-                        RichText::new(format!("Connecting to receiver at {}...", sender_state.target_address))
-                            .size(14.0)
-                            .color(Color32::YELLOW),
-                    );
-                }
-                SenderStatus::Streaming { hz, frames_sent } => {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").size(20.0).color(Color32::GREEN));
-                        ui.label(
-                            RichText::new("Actively streaming telemetry data")
-                                .size(14.0)
-                                .color(Color32::GREEN),
-                        );
-                    });
-                    ui.add_space(8.0);
-
-                    use egui_extras::{Column, TableBuilder};
-                    TableBuilder::new(ui)
-                        .striped(false)
-                        .column(Column::exact(150.0))
-                        .column(Column::remainder())
-                        .body(|mut body| {
-                            body.row(20.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.label(RichText::new("Update Rate:").size(14.0).color(Color32::GRAY));
-                                });
-                                row.col(|ui| {
-                                    ui.label(RichText::new(format!("{} Hz", hz)).size(14.0).color(Color32::WHITE));
-                                });
-                            });
-                            body.row(20.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.label(RichText::new("Frames Sent:").size(14.0).color(Color32::GRAY));
-                                });
-                                row.col(|ui| {
-                                    ui.label(RichText::new(format!("{}", frames_sent)).size(14.0).color(Color32::WHITE));
-                                });
-                            });
-                            body.row(20.0, |mut row| {
-                                row.col(|ui| {
-                                    ui.label(RichText::new("Target:").size(14.0).color(Color32::GRAY));
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(&sender_state.target_address)
-                                            .size(14.0)
-                                            .color(Color32::WHITE)
-                                            .monospace(),
-                                    );
-                                });
-                            });
-                        });
-                }
-                SenderStatus::Error(msg) => {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("✗").size(20.0).color(Color32::RED));
-                        ui.label(
-                            RichText::new("An error occurred:")
-                                .size(14.0)
-                                .color(Color32::RED),
-                        );
-                    });
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(msg)
-                            .size(14.0)
-                            .color(Color32::from_rgb(255, 150, 150))
-                            .monospace(),
-                    );
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new("The application will automatically retry...")
-                            .size(14.0)
-                            .color(Color32::GRAY),
-                    );
-                }
-            }
-        });
-
-    ui.add_space(16.0);
-
-    // Information section
-    egui::Frame::none()
-        .fill(Color32::from_rgb(30, 35, 45))
-        .rounding(8.0)
-        .inner_margin(16.0)
-        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(60, 70, 90)))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("ℹ About the Sender")
-                    .size(16.0)
-                    .strong()
-                    .color(Color32::from_rgb(150, 180, 220)),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("The sender connects to iRacing's shared memory and streams telemetry data to this application.")
-                    .size(13.0)
-                    .color(Color32::LIGHT_GRAY),
-            );
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("It will automatically:")
-                    .size(13.0)
-                    .color(Color32::LIGHT_GRAY),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("  •").size(13.0).color(Color32::LIGHT_GRAY));
-                ui.label(
-                    RichText::new("Detect when iRacing is running")
-                        .size(13.0)
-                        .color(Color32::LIGHT_GRAY),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("  •").size(13.0).color(Color32::LIGHT_GRAY));
-                ui.label(
-                    RichText::new("Wait for an active session")
-                        .size(13.0)
-                        .color(Color32::LIGHT_GRAY),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("  •").size(13.0).color(Color32::LIGHT_GRAY));
-                ui.label(
-                    RichText::new("Stream telemetry at ~60 Hz")
-                        .size(13.0)
-                        .color(Color32::LIGHT_GRAY),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("  •").size(13.0).color(Color32::LIGHT_GRAY));
-                ui.label(
-                    RichText::new("Retry on connection errors")
-                        .size(13.0)
-                        .color(Color32::LIGHT_GRAY),
-                );
-            });
-        });
-
-    if let Some(error) = &sender_state.last_error {
-        ui.add_space(16.0);
-        egui::Frame::none()
-            .fill(Color32::from_rgb(60, 30, 30))
-            .rounding(8.0)
-            .inner_margin(12.0)
-            .stroke(egui::Stroke::new(2.0_f32, Color32::from_rgb(200, 80, 80)))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("⚠ Last Error")
-                        .size(16.0)
-                        .strong()
-                        .color(Color32::from_rgb(255, 150, 150)),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(error)
-                        .size(13.0)
-                        .color(Color32::from_rgb(255, 180, 180))
-                        .monospace(),
-                );
-            });
+/// The icon, the text and the color of the status card.
+pub fn status_line(state: &SenderState) -> (&'static str, String, Color) {
+    match &state.status {
+        SenderStatus::Disconnected => ("⭕", "Disconnected - Not running".into(), GRAY),
+        SenderStatus::ConnectingToIRacing => ("🔄", "Connecting to iRacing...".into(), YELLOW),
+        SenderStatus::WaitingForSession => ("⏳", "Waiting for iRacing session...".into(), YELLOW),
+        SenderStatus::ConnectingToReceiver => (
+            "🔄",
+            format!("Connecting to receiver at {}...", state.target_address),
+            YELLOW,
+        ),
+        SenderStatus::Streaming { hz, frames_sent } => (
+            "",
+            format!("Streaming at {hz} Hz ({frames_sent} frames sent)"),
+            GREEN,
+        ),
+        SenderStatus::Error(msg) => ("", format!("Error: {msg}"), RED),
     }
-    }); // ScrollArea
+}
+
+/// The fill and the border of the status card.
+fn status_colors(status: &SenderStatus) -> (Color, Color) {
+    match status {
+        SenderStatus::Streaming { .. } => (Color::rgb(20, 60, 30), GREEN),
+        SenderStatus::Error(_) => (Color::rgb(80, 20, 20), RED),
+        _ => (Color::rgb(60, 50, 20), YELLOW),
+    }
+}
+
+fn panel(title: &str) -> Div {
+    ui::frame(PANEL_FILL, Some((1.0, PANEL_BORDER)), 16.0)
+        .rounded(px(8.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(heading(title.to_string(), 18.0, ui::HEADER_TEXT_COLOR).mb(px(4.0)))
+}
+
+fn key_value(label: &str, value: Div) -> Div {
+    div()
+        .flex()
+        .child(
+            div()
+                .w(px(150.0))
+                .child(text(label.to_string(), 14.0, GRAY)),
+        )
+        .child(value)
+}
+
+fn render_details(state: &SenderState) -> Div {
+    let gray = |s: &str| text(s.to_string(), 14.0, GRAY);
+    let details = panel("Status Details");
+    match &state.status {
+        SenderStatus::Disconnected => details.child(gray("The sender is not currently running.")).child(gray(
+            "The application will automatically attempt to connect to iRacing when it's running.",
+        )),
+        SenderStatus::ConnectingToIRacing => details
+            .child(text("Attempting to connect to iRacing shared memory...", 14.0, YELLOW))
+            .child(gray("Make sure iRacing is running and you're in a session.")),
+        SenderStatus::WaitingForSession => details
+            .child(text("Connected to iRacing, waiting for active session...", 14.0, YELLOW))
+            .child(gray("Join a session or start a test drive to begin streaming telemetry.")),
+        SenderStatus::ConnectingToReceiver => details.child(text(
+            format!("Connecting to receiver at {}...", state.target_address),
+            14.0,
+            YELLOW,
+        )),
+        SenderStatus::Streaming { hz, frames_sent } => details
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(text("●", 20.0, GREEN))
+                    .child(text("Actively streaming telemetry data", 14.0, GREEN)),
+            )
+            .child(key_value("Update Rate:", num(format!("{hz} Hz"), 14.0, WHITE)))
+            .child(key_value("Frames Sent:", num(frames_sent.to_string(), 14.0, WHITE)))
+            .child(key_value("Target:", num(state.target_address.clone(), 14.0, WHITE))),
+        SenderStatus::Error(msg) => details
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(text("✗", 20.0, RED))
+                    .child(text("An error occurred:", 14.0, RED)),
+            )
+            .child(num(msg.clone(), 14.0, Color::rgb(255, 150, 150)))
+            .child(gray("The application will automatically retry...")),
+    }
+}
+
+pub fn render(state: &SenderState) -> impl IntoElement {
+    let (icon, status, color) = status_line(state);
+    let (fill, border) = status_colors(&state.status);
+    let bullet = |s: &str| text(format!("  •  {s}"), 13.0, LIGHT_GRAY);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(heading("iRacing Sender", 24.0, WHITE))
+        .child(
+            ui::frame(fill, Some((2.0, border)), 16.0)
+                .rounded(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(text(icon, 28.0, color))
+                .child(heading(status, 20.0, color)),
+        )
+        .child(panel("Configuration").child(key_value(
+            "Target Address:",
+            num(state.target_address.clone(), 14.0, WHITE),
+        )))
+        .child(render_details(state))
+        .child(
+            ui::frame(Color::rgb(30, 35, 45), Some((1.0, Color::rgb(60, 70, 90))), 16.0)
+                .rounded(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(heading("ℹ About the Sender", 16.0, Color::rgb(150, 180, 220)))
+                .child(text(
+                    "The sender connects to iRacing's shared memory and streams telemetry data to this application.",
+                    13.0,
+                    LIGHT_GRAY,
+                ))
+                .child(text("It will automatically:", 13.0, LIGHT_GRAY))
+                .child(bullet("Detect when iRacing is running"))
+                .child(bullet("Wait for an active session"))
+                .child(bullet("Stream telemetry at ~60 Hz"))
+                .child(bullet("Retry on connection errors")),
+        )
+        .children(state.last_error.as_ref().map(|error| {
+            ui::frame(Color::rgb(60, 30, 30), Some((2.0, Color::rgb(200, 80, 80))), 12.0)
+                .rounded(px(8.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(heading("⚠ Last Error", 16.0, Color::rgb(255, 150, 150)))
+                .child(num(error.clone(), 13.0, Color::rgb(255, 180, 180)))
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(status: SenderStatus) -> SenderState {
+        let mut state = SenderState::new("10.0.0.2:5555".to_string());
+        state.status = status;
+        state
+    }
+
+    #[test]
+    fn status_line_shows_the_target_while_it_connects() {
+        let (_, text, color) = status_line(&state(SenderStatus::ConnectingToReceiver));
+        assert_eq!(text, "Connecting to receiver at 10.0.0.2:5555...");
+        assert_eq!(color, YELLOW);
+    }
+
+    #[test]
+    fn status_line_shows_the_rate_while_it_streams() {
+        let (_, text, color) = status_line(&state(SenderStatus::Streaming {
+            hz: 60,
+            frames_sent: 1200,
+        }));
+        assert_eq!(text, "Streaming at 60 Hz (1200 frames sent)");
+        assert_eq!(color, GREEN);
+    }
+
+    #[test]
+    fn status_line_shows_the_error() {
+        let (_, text, color) = status_line(&state(SenderStatus::Error("no iRacing".into())));
+        assert_eq!(text, "Error: no iRacing");
+        assert_eq!(color, RED);
+    }
 }

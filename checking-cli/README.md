@@ -1,7 +1,10 @@
 # checking
 
-GUI application for iRacing fuel strategy. It uses `egui` and builds on Windows
-and Linux.
+GUI application for iRacing fuel strategy. It uses `gpui` and `gpui-component`,
+and builds on Windows and Linux. It needs Rust 1.101 or later.
+
+On Windows, gpui draws with Direct3D 11 and DirectComposition. Thus the overlay
+windows are transparent, and the game shows through the overlay cards.
 
 ## Functions
 
@@ -19,7 +22,10 @@ cargo build -p checking-cli --release
 ```
 
 For the Windows builds, see the recipes in the `justfile` at the top of the
-repository.
+repository. A Windows cross build needs the gpui shaders, which only the
+Windows tool `fxc.exe` compiles. The `gpui-shaders` recipe runs `fxc.exe` under
+Wine in the `gwihlidal/fxc` Docker image, and the `windows` and `dist` recipes
+call it.
 
 ## Run
 

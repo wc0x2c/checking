@@ -7,7 +7,8 @@ authors.workspace = true
 license.workspace = true
 edition.workspace = true
 repository.workspace = true
-rust-version.workspace = true
+# gpui needs Rust 1.101. The library crates keep the workspace version.
+rust-version = "1.101"
 keywords.workspace = true
 categories = ["games", "gui"]
 include = ["src/**", "LICENSE-*"]
@@ -21,10 +22,11 @@ bench = false
 checking-protocol = { path = "../crates/checking-protocol", version = "0.1.0" }
 checking-fuel = { path = "../crates/checking-fuel", version = "0.1.0" }
 checking-iracingio = { path = "../crates/checking-iracingio", version = "0.1.0" }
-eframe = "0.30"
-egui = "0.30"
-egui_plot = "0.30"
-egui_extras = { version = "0.30" }
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+gpui-component = "1.1.0"
+log = "0.4"
+env_logger = "0.11"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 anyhow = { workspace = true }

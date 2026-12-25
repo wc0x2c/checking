@@ -1,314 +1,252 @@
-use super::{AVG_COLOR, LOW_COLOR, MAX_COLOR, PUSH_COLOR};
+//! The Debug page: the fuel capacity values and the fuel estimates of each lap.
+
 use checking_fuel::AppState;
-use eframe::egui;
-use egui::{Color32, RichText};
-use egui_plot::{Line, Plot, PlotPoints, VLine};
+use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
 
-/// Width of the caption column in the current frame grid. It fits the longest
-/// caption ("DriverCarFuelMaxLtr (SDK):"), so that the values align.
-const DEBUG_LABEL_COL_WIDTH: f32 = 190.0;
+use crate::ui::plot::{Marker, Plot, Series};
+use crate::ui::{
+    self, AVG_COLOR, Color, GRAY, GREEN, LIGHT_BLUE, LIGHT_GRAY, LOW_COLOR, MAX_COLOR, PUSH_COLOR,
+    RED, WHITE, YELLOW, heading, num, text,
+};
 
-pub fn render_debug_tab(ui: &mut egui::Ui, state: &AppState) {
-    egui::ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.heading(RichText::new("Debug: Fuel Estimations Over Time").size(24.0));
-            ui.add_space(8.0);
+/// Width of the caption column in the current frame grid. It fits the longest caption, so that the
+/// values align.
+const DEBUG_LABEL_COL_WIDTH: f32 = 260.0;
 
-            // Show the fuel capacity section first. Its data is available immediately.
-            render_fuel_capacity_debug(ui, state);
+const CHART_HEIGHT: f32 = 250.0;
 
-            ui.add_space(20.0);
-            ui.separator();
-            ui.add_space(12.0);
+/// Number of laps in the fuel capacity table.
+const CAPACITY_TABLE_ROWS: usize = 50;
 
-            if state.lap_snapshots.is_empty() {
-                ui.label(
-                    RichText::new("Complete some laps to see fuel estimation charts.")
-                        .size(16.0)
-                        .color(Color32::GRAY),
-                );
-                return;
-            }
+const USED_CAPACITY_COLOR: Color = Color::rgb(255, 150, 255);
 
-            // One point for each lap snapshot.
-            let mut low_points = Vec::new();
-            let mut avg_points = Vec::new();
-            let mut push_points = Vec::new();
-            let mut max_points = Vec::new();
-            let mut fuel_points = Vec::new();
-            let mut fuel_used_points = Vec::new();
-            let mut yellow_laps = Vec::new();
-
-            for s in state.lap_snapshots.iter() {
-                let x = s.lap_number as f64;
-
-                if let Some(val) = s.low_estimate {
-                    low_points.push([x, val as f64]);
-                }
-                if let Some(val) = s.avg_estimate {
-                    avg_points.push([x, val as f64]);
-                }
-                if let Some(val) = s.push_estimate {
-                    push_points.push([x, val as f64]);
-                }
-                if let Some(val) = s.max_estimate {
-                    max_points.push([x, val as f64]);
-                }
-
-                fuel_points.push([x, s.fuel_level_at_start as f64]);
-
-                if let Some(fuel_used) = s.fuel_used {
-                    fuel_used_points.push([x, fuel_used as f64]);
-                }
-
-                if s.was_yellow_lap {
-                    yellow_laps.push(x);
-                }
-            }
-
-            let low_points: PlotPoints = low_points.into();
-            let avg_points: PlotPoints = avg_points.into();
-            let push_points: PlotPoints = push_points.into();
-            let max_points: PlotPoints = max_points.into();
-            let fuel_points: PlotPoints = fuel_points.into();
-            let fuel_used_points: PlotPoints = fuel_used_points.into();
-
-            // Fuel estimations plot
-            ui.label(
-                RichText::new(format!(
-                    "Fuel Per Lap Estimations ({} laps)",
-                    state.lap_snapshots.len()
-                ))
-                .size(18.0)
-                .strong(),
-            );
-            Plot::new("fuel_estimations")
-                .height(250.0)
-                .legend(egui_plot::Legend::default())
-                .x_axis_label("Lap")
-                .y_axis_label("L/Lap")
-                .show(ui, |plot_ui| {
-                    // Gray line: the fuel that each lap used.
-                    plot_ui.line(
-                        Line::new(fuel_used_points)
-                            .color(Color32::GRAY)
-                            .width(2.0_f32)
-                            .name("Actual"),
-                    );
-
-                    plot_ui.line(Line::new(low_points).color(LOW_COLOR).name("LOW"));
-                    plot_ui.line(Line::new(avg_points).color(AVG_COLOR).name("AVG"));
-                    plot_ui.line(Line::new(push_points).color(PUSH_COLOR).name("PUSH"));
-                    plot_ui.line(Line::new(max_points).color(MAX_COLOR).name("MAX"));
-
-                    // Add yellow flag indicators for yellow laps
-                    for x in &yellow_laps {
-                        plot_ui.vline(VLine::new(*x).color(Color32::YELLOW).width(2.0_f32));
-                    }
-                });
-
-            ui.add_space(12.0);
-
-            // Fuel level plot
-            ui.label(RichText::new("Fuel Level at Lap Start").size(18.0).strong());
-            Plot::new("fuel_level")
-                .height(250.0)
-                .legend(egui_plot::Legend::default())
-                .x_axis_label("Lap")
-                .y_axis_label("Liters")
-                .show(ui, |plot_ui| {
-                    plot_ui.line(
-                        Line::new(fuel_points)
-                            .color(Color32::from_rgb(100, 200, 100))
-                            .name("Fuel Level"),
-                    );
-
-                    // Add yellow flag indicators for yellow laps
-                    for x in &yellow_laps {
-                        plot_ui.vline(VLine::new(*x).color(Color32::YELLOW).width(2.0_f32));
-                    }
-                });
-
-            ui.add_space(12.0);
-
-            // Stats summary
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Total laps recorded: {}",
-                        state.lap_snapshots.len()
-                    ))
-                    .size(14.0)
-                    .color(Color32::LIGHT_GRAY),
-                );
-                ui.add_space(16.0);
-                let yellow_count = state
-                    .lap_snapshots
-                    .iter()
-                    .filter(|s| s.was_yellow_lap)
-                    .count();
-                if yellow_count > 0 {
-                    ui.label(
-                        RichText::new(format!("Yellow flag laps: {}", yellow_count))
-                            .size(14.0)
-                            .color(Color32::YELLOW),
-                    );
-                }
-            });
-        }); // ScrollArea
+/// The tank capacity that the fuel level and its percentage give. 0 when the percentage is too
+/// small to divide by.
+pub fn calculated_capacity(fuel_level: f32, fuel_level_pct: f32) -> f32 {
+    if fuel_level_pct > 0.001 {
+        fuel_level / fuel_level_pct
+    } else {
+        0.0
+    }
 }
 
-fn render_fuel_capacity_debug(ui: &mut egui::Ui, state: &AppState) {
-    // Fuel Capacity Debug Section
-    ui.label(
-        RichText::new("Fuel Capacity Debug (for partial fuel leagues)")
-            .size(18.0)
-            .strong(),
-    );
-    ui.add_space(8.0);
+pub fn render(state: &AppState) -> impl IntoElement {
+    let page = div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(heading("Debug: Fuel Estimations Over Time", 24.0, WHITE))
+        .child(render_fuel_capacity_debug(state))
+        .child(div().h(px(1.0)).w_full().bg(Color::gray(60)));
 
-    // Current frame values
-    egui::Frame::none()
-        .fill(Color32::from_rgb(30, 35, 40))
-        .inner_margin(12.0)
-        .rounding(4.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new("Current Frame Values:").size(14.0).strong());
-            ui.add_space(4.0);
+    if state.lap_snapshots.is_empty() {
+        return page.child(text(
+            "Complete some laps to see fuel estimation charts.",
+            16.0,
+            GRAY,
+        ));
+    }
 
-            // Use a fixed caption width. An automatic grid gets its width from
-            // the widest cell in the current frame. Some rows below are not in
-            // all frames, so the column width would change.
-            egui::Grid::new("fuel_debug_current")
-                .num_columns(2)
-                .spacing([20.0, 4.0])
-                .min_col_width(DEBUG_LABEL_COL_WIDTH)
-                .show(ui, |ui| {
-                    ui.label("FuelLevel (L):");
-                    ui.label(
-                        RichText::new(format!("{:.3}", state.latest_frame.fuel_level))
-                            .color(Color32::WHITE)
-                            .family(egui::FontFamily::Monospace),
-                    );
-                    ui.end_row();
+    let snapshots = &state.lap_snapshots;
+    let points = |value: fn(&checking_fuel::LapSnapshot) -> Option<f32>| -> Vec<(f64, f64)> {
+        snapshots
+            .iter()
+            .filter_map(|s| value(s).map(|v| (s.lap_number as f64, v as f64)))
+            .collect()
+    };
+    let yellow_markers: Vec<Marker> = snapshots
+        .iter()
+        .filter(|s| s.was_yellow_lap)
+        .map(|s| Marker {
+            x: s.lap_number as f64,
+            color: YELLOW,
+            width: 2.0,
+        })
+        .collect();
 
-                    ui.label("FuelLevelPct (raw):");
-                    ui.label(
-                        RichText::new(format!("{:.6}", state.latest_frame.fuel_level_pct))
-                            .color(Color32::WHITE)
-                            .family(egui::FontFamily::Monospace),
-                    );
-                    ui.end_row();
+    let estimates = Plot {
+        series: vec![
+            Series::new("Actual", points(|s| s.fuel_used), GRAY).width(2.0),
+            Series::new("LOW", points(|s| s.low_estimate), LOW_COLOR),
+            Series::new("AVG", points(|s| s.avg_estimate), AVG_COLOR),
+            Series::new("PUSH", points(|s| s.push_estimate), PUSH_COLOR),
+            Series::new("MAX", points(|s| s.max_estimate), MAX_COLOR),
+        ],
+        markers: yellow_markers.clone(),
+        x_label: Some("Lap".into()),
+        y_label: Some("L/Lap".into()),
+    };
+    let fuel_level = Plot {
+        series: vec![Series::new(
+            "Fuel Level",
+            points(|s| Some(s.fuel_level_at_start)),
+            Color::rgb(100, 200, 100),
+        )],
+        markers: yellow_markers,
+        x_label: Some("Lap".into()),
+        y_label: Some("Liters".into()),
+    };
+    let yellow_count = snapshots.iter().filter(|s| s.was_yellow_lap).count();
 
-                    ui.label("FuelLevelPct (%):");
-                    ui.label(
-                        RichText::new(format!("{:.2}%", state.latest_frame.fuel_level_pct * 100.0))
-                            .color(Color32::LIGHT_BLUE)
-                            .family(egui::FontFamily::Monospace),
-                    );
-                    ui.end_row();
+    page.child(heading(
+        format!("Fuel Per Lap Estimations ({} laps)", snapshots.len()),
+        18.0,
+        WHITE,
+    ))
+    .child(estimates.render(CHART_HEIGHT))
+    .child(heading("Fuel Level at Lap Start", 18.0, WHITE))
+    .child(fuel_level.render(CHART_HEIGHT))
+    .child(
+        div()
+            .flex()
+            .gap(px(16.0))
+            .child(text(
+                format!("Total laps recorded: {}", snapshots.len()),
+                14.0,
+                LIGHT_GRAY,
+            ))
+            .children(
+                (yellow_count > 0)
+                    .then(|| text(format!("Yellow flag laps: {yellow_count}"), 14.0, YELLOW)),
+            ),
+    )
+}
 
-                    ui.label("Max fuel (SDK tank x league limit):");
-                    ui.label(
-                        RichText::new(format!("{:.3} L", state.latest_frame.fuel_max_ltr))
-                            .color(Color32::YELLOW)
-                            .family(egui::FontFamily::Monospace),
-                    );
-                    ui.end_row();
+fn caption_row(label: &str, value: Div) -> Div {
+    div()
+        .flex()
+        .gap(px(20.0))
+        .child(
+            div()
+                .w(px(DEBUG_LABEL_COL_WIDTH))
+                .child(text(label.to_string(), 14.0, LIGHT_GRAY)),
+        )
+        .child(value)
+}
 
-                    ui.label("Calculated Capacity:");
-                    let calculated = if state.latest_frame.fuel_level_pct > 0.001 {
-                        state.latest_frame.fuel_level / state.latest_frame.fuel_level_pct
-                    } else {
-                        0.0
-                    };
-                    ui.label(
-                        RichText::new(format!("{:.3} L", calculated))
-                            .color(Color32::GREEN)
-                            .family(egui::FontFamily::Monospace),
-                    );
-                    ui.end_row();
+fn render_fuel_capacity_debug(state: &AppState) -> Div {
+    let frame = &state.latest_frame;
+    let calculated = calculated_capacity(frame.fuel_level, frame.fuel_level_pct);
+    let diff = (frame.fuel_max_ltr - calculated).abs();
 
-                    ui.label("Used Capacity (fuel_capacity):");
-                    ui.label(
-                        RichText::new(format!("{:.3} L", state.latest_frame.fuel_capacity))
-                            .color(Color32::from_rgb(255, 150, 255))
-                            .family(egui::FontFamily::Monospace),
-                    );
-                    ui.end_row();
+    let current = ui::frame(Color::rgb(30, 35, 40), None, 12.0)
+        .rounded(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(heading("Current Frame Values:", 14.0, WHITE))
+        .child(caption_row("FuelLevel (L):", num(format!("{:.3}", frame.fuel_level), 14.0, WHITE)))
+        .child(caption_row("FuelLevelPct (raw):", num(format!("{:.6}", frame.fuel_level_pct), 14.0, WHITE)))
+        .child(caption_row(
+            "FuelLevelPct (%):",
+            num(format!("{:.2}%", frame.fuel_level_pct * 100.0), 14.0, LIGHT_BLUE),
+        ))
+        .child(caption_row(
+            "Max fuel (SDK tank x league limit):",
+            num(format!("{:.3} L", frame.fuel_max_ltr), 14.0, YELLOW),
+        ))
+        .child(caption_row("Calculated Capacity:", num(format!("{calculated:.3} L"), 14.0, GREEN)))
+        .child(caption_row(
+            "Used Capacity (fuel_capacity):",
+            num(format!("{:.3} L", frame.fuel_capacity), 14.0, USED_CAPACITY_COLOR),
+        ))
+        .children((diff > 1.0 && calculated > 0.0).then(|| {
+            caption_row(
+                "WARNING:",
+                text(
+                    format!(
+                        "Max fuel ({:.1}L) differs from calculated ({calculated:.1}L) by {diff:.1}L - possible partial fuel!",
+                        frame.fuel_max_ltr
+                    ),
+                    14.0,
+                    RED,
+                ),
+            )
+        }));
 
-                    // Show the values if they are different.
-                    let diff = (state.latest_frame.fuel_max_ltr - calculated).abs();
-                    if diff > 1.0 && calculated > 0.0 {
-                        ui.label(RichText::new("WARNING:").color(Color32::RED).strong());
-                        ui.label(
-                            RichText::new(format!(
-                                "Max fuel ({:.1}L) differs from calculated ({:.1}L) by {:.1}L - possible partial fuel!",
-                                state.latest_frame.fuel_max_ltr,
-                                calculated,
-                                diff
-                            ))
-                            .color(Color32::RED),
-                        );
-                        ui.end_row();
-                    }
-                });
+    let section = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(heading(
+            "Fuel Capacity Debug (for partial fuel leagues)",
+            18.0,
+            WHITE,
+        ))
+        .child(current);
+    if state.lap_snapshots.is_empty() {
+        return section;
+    }
+
+    let row = |cells: [Div; 5]| {
+        let [a, b, c, d, e] = cells;
+        div()
+            .flex()
+            .gap(px(15.0))
+            .child(a.w(px(50.0)))
+            .child(b.w(px(110.0)))
+            .child(c.w(px(110.0)))
+            .child(d.w(px(110.0)))
+            .child(e.w(px(110.0)))
+    };
+    let header = row([
+        "Lap",
+        "FuelLevelPct",
+        "SDK Max (L)",
+        "Calculated (L)",
+        "Used (L)",
+    ]
+    .map(|h| heading(h, 14.0, WHITE)));
+    let rows = state
+        .lap_snapshots
+        .iter()
+        .rev()
+        .take(CAPACITY_TABLE_ROWS)
+        .map(|snap| {
+            row([
+                num(snap.lap_number.to_string(), 14.0, WHITE),
+                num(format!("{:.4}", snap.fuel_level_pct), 14.0, WHITE),
+                num(format!("{:.1}", snap.fuel_max_ltr), 14.0, YELLOW),
+                num(
+                    format!(
+                        "{:.1}",
+                        calculated_capacity(snap.fuel_level_at_start, snap.fuel_level_pct)
+                    ),
+                    14.0,
+                    GREEN,
+                ),
+                num(
+                    format!("{:.1}", snap.fuel_capacity_calculated),
+                    14.0,
+                    USED_CAPACITY_COLOR,
+                ),
+            ])
         });
 
-    ui.add_space(12.0);
+    section
+        .child(heading("Fuel Capacity Per Lap:", 14.0, WHITE))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(header)
+                .children(rows),
+        )
+}
 
-    // Historical fuel capacity values per lap
-    if !state.lap_snapshots.is_empty() {
-        ui.label(RichText::new("Fuel Capacity Per Lap:").size(14.0).strong());
-        ui.add_space(4.0);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        egui::ScrollArea::vertical()
-            .max_height(200.0)
-            .id_salt("fuel_capacity_history")
-            .show(ui, |ui| {
-                egui::Grid::new("fuel_debug_history")
-                    .num_columns(5)
-                    .spacing([15.0, 2.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        // Header
-                        ui.label(RichText::new("Lap").strong());
-                        ui.label(RichText::new("FuelLevelPct").strong());
-                        ui.label(RichText::new("SDK Max (L)").strong());
-                        ui.label(RichText::new("Calculated (L)").strong());
-                        ui.label(RichText::new("Used (L)").strong());
-                        ui.end_row();
+    #[test]
+    fn calculated_capacity_divides_by_the_percentage() {
+        assert_eq!(calculated_capacity(30.0, 0.5), 60.0);
+    }
 
-                        for snap in state.lap_snapshots.iter().rev().take(50) {
-                            ui.label(format!("{}", snap.lap_number));
-                            ui.label(
-                                RichText::new(format!("{:.4}", snap.fuel_level_pct))
-                                    .family(egui::FontFamily::Monospace),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.1}", snap.fuel_max_ltr))
-                                    .family(egui::FontFamily::Monospace)
-                                    .color(Color32::YELLOW),
-                            );
-                            let calculated = if snap.fuel_level_pct > 0.001 {
-                                snap.fuel_level_at_start / snap.fuel_level_pct
-                            } else {
-                                0.0
-                            };
-                            ui.label(
-                                RichText::new(format!("{:.1}", calculated))
-                                    .family(egui::FontFamily::Monospace)
-                                    .color(Color32::GREEN),
-                            );
-                            ui.label(
-                                RichText::new(format!("{:.1}", snap.fuel_capacity_calculated))
-                                    .family(egui::FontFamily::Monospace)
-                                    .color(Color32::from_rgb(255, 150, 255)),
-                            );
-                            ui.end_row();
-                        }
-                    });
-            });
+    #[test]
+    fn calculated_capacity_of_an_empty_percentage_is_zero() {
+        assert_eq!(calculated_capacity(30.0, 0.0), 0.0);
+        assert_eq!(calculated_capacity(30.0, 0.0005), 0.0);
     }
 }
