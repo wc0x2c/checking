@@ -149,6 +149,20 @@ pub enum SizeSource {
     Unchanged,
 }
 
+impl SizeSource {
+    /// Each resize on Windows makes a `SetWindowPos` call, and the transparent window blinks.
+    /// Thus a window that has the correct size does not resize.
+    pub fn needs_resize(self, overlay_size: OverlaySize) -> bool {
+        match (self, overlay_size) {
+            (SizeSource::Config, _) => true,
+            // Only a resizable overlay gives its size to the config.
+            (SizeSource::Window, OverlaySize::Fixed(..)) => true,
+            (SizeSource::Window, OverlaySize::FromConfig) => false,
+            (SizeSource::Unchanged, _) => false,
+        }
+    }
+}
+
 /// Compares the config size and the window size with the size after the last frame.
 pub fn size_source(config: (f32, f32), window: (f32, f32), last: Option<(f32, f32)>) -> SizeSource {
     let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() <= 0.5 && (a.1 - b.1).abs() <= 0.5;
@@ -223,8 +237,7 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
                     let bounds = window.bounds();
                     let window_size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     let source = size_source(config_size, window_size, last);
-                    // Only a resizable overlay gives its size to the config.
-                    if source == SizeSource::Config || kind.size() != OverlaySize::FromConfig {
+                    if source.needs_resize(kind.size()) {
                         window.resize(size(px(config_size.0), px(config_size.1)));
                         Bounds {
                             size: size(px(config_size.0), px(config_size.1)),
@@ -347,6 +360,17 @@ mod tests {
             size_source((400.0, 600.0), (200.0, 150.0), None),
             SizeSource::Config
         );
+    }
+
+    #[test]
+    fn only_a_wrong_size_needs_a_resize() {
+        let fixed = OverlaySize::Fixed(200.0, 100.0);
+        assert!(SizeSource::Config.needs_resize(fixed));
+        assert!(SizeSource::Config.needs_resize(OverlaySize::FromConfig));
+        assert!(SizeSource::Window.needs_resize(fixed));
+        assert!(!SizeSource::Window.needs_resize(OverlaySize::FromConfig));
+        assert!(!SizeSource::Unchanged.needs_resize(fixed));
+        assert!(!SizeSource::Unchanged.needs_resize(OverlaySize::FromConfig));
     }
 
     #[test]
