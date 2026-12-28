@@ -8,8 +8,8 @@ use checking_fuel::AppState;
 use checking_protocol::DriverInfo;
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ResizeEdge, Styled, Window,
-    canvas, div, prelude::FluentBuilder as _, px,
+    KeyDownEvent, MouseButton, ParentElement, Render, ResizeEdge, Styled, Window,
+    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::app::AppModel;
@@ -213,7 +213,6 @@ impl Render for OverlayView {
             render_content(self.kind, &state, config)
         };
         let kind = self.kind;
-        let model = self.model.clone();
         let close_model = self.model.clone();
 
         div()
@@ -224,12 +223,11 @@ impl Render for OverlayView {
             .font_family(ui::ui_family())
             .text_color(WHITE)
             .child(content)
-            .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
-                // The native move gives a smooth drag. The position is read back from the window
-                // bounds while the overlays are unlocked.
-                if !model.read(cx).config.locked {
-                    window.start_window_move();
-                }
+            // On Windows, `Window::start_window_move` does nothing. A drag area is a title bar for
+            // the hit test, and Windows moves the window. The position is read back from the
+            // window bounds while the overlays are unlocked.
+            .when(!locked, |this| {
+                this.window_control_area(WindowControlArea::Drag)
             })
             .on_key_down(move |event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {
