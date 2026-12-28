@@ -7,9 +7,10 @@
 use checking_fuel::AppState;
 use checking_protocol::DriverInfo;
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ParentElement, Render, ResizeEdge, Styled, Window,
-    WindowControlArea, canvas, div, prelude::FluentBuilder as _, px,
+    AnyElement, Context, DispatchPhase, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, Size, Styled, Window, WindowControlArea, canvas, div,
+    prelude::FluentBuilder as _, px, size,
 };
 
 use crate::app::AppModel;
@@ -74,6 +75,9 @@ const MINIMAP_HEIGHT: f32 = 20.0;
 
 /// Size of the corner that resizes an unlocked overlay.
 const RESIZE_GRIP_SIZE: f32 = 14.0;
+
+/// The smallest size that the resize grip gives an overlay, so that the grip stays usable.
+const MIN_OVERLAY_SIZE: (f32, f32) = (60.0, 40.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OverlayKind {
@@ -190,6 +194,8 @@ pub struct OverlayView {
     kind: OverlayKind,
     model: Entity<AppModel>,
     focus: FocusHandle,
+    /// The resize that the grip does while the left mouse button is down.
+    grip_resize: Option<GripResize>,
 }
 
 impl OverlayView {
@@ -199,6 +205,7 @@ impl OverlayView {
             kind,
             model,
             focus: cx.focus_handle(),
+            grip_resize: None,
         }
     }
 }
@@ -243,13 +250,80 @@ impl Render for OverlayView {
                         .right_0()
                         .size(px(RESIZE_GRIP_SIZE))
                         .bg(WHITE.faded(0.3))
-                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                            cx.stop_propagation();
-                            window.start_window_resize(ResizeEdge::BottomRight);
-                        }),
+                        // The grip hides the drag area below it from the hit test.
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                cx.stop_propagation();
+                                this.grip_resize =
+                                    Some(GripResize::new(window.viewport_size(), event.position));
+                                cx.notify();
+                            }),
+                        ),
                 )
             })
+            .when_some(self.grip_resize, |this, resize| {
+                this.child(resize_listeners(resize, cx))
+            })
     }
+}
+
+/// A resize with the grip.
+///
+/// On Windows, `Window::start_window_resize` does nothing. Thus the overlay calculates the new
+/// size from the mouse position. The window keeps its top-left corner, so a window-relative
+/// mouse position stays correct while the window changes size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GripResize {
+    /// The window size minus the mouse position when the left mouse button went down.
+    offset: Size<Pixels>,
+}
+
+impl GripResize {
+    fn new(window_size: Size<Pixels>, mouse: Point<Pixels>) -> Self {
+        Self {
+            offset: size(window_size.width - mouse.x, window_size.height - mouse.y),
+        }
+    }
+
+    /// The window size for a mouse position, not smaller than [`MIN_OVERLAY_SIZE`].
+    fn window_size(self, mouse: Point<Pixels>) -> Size<Pixels> {
+        size(
+            (mouse.x + self.offset.width).max(px(MIN_OVERLAY_SIZE.0)),
+            (mouse.y + self.offset.height).max(px(MIN_OVERLAY_SIZE.1)),
+        )
+    }
+}
+
+/// An empty element that follows the mouse in all of the window while the grip resizes it.
+///
+/// The listeners of an element get a mouse move only while the mouse is over it. While the window
+/// grows, the mouse is often outside of the grip and outside of the window.
+fn resize_listeners(resize: GripResize, cx: &mut Context<OverlayView>) -> impl IntoElement {
+    let view = cx.entity().downgrade();
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, _| {
+                if phase == DispatchPhase::Bubble && event.pressed_button == Some(MouseButton::Left)
+                {
+                    window.resize(resize.window_size(event.position));
+                }
+            });
+            let view = view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                    let _ = view.update(cx, |this, cx| {
+                        this.grip_resize = None;
+                        cx.notify();
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .size_full()
 }
 
 fn render_content(kind: OverlayKind, state: &AppState, config: &OverlayConfig) -> AnyElement {
@@ -1068,6 +1142,29 @@ fn paint_lap_fuel_scale(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn grip_resize_keeps_the_mouse_offset() {
+        // The mouse went down 4 px inside the bottom-right corner of a 300x200 window.
+        let resize = GripResize::new(size(px(300.0), px(200.0)), Point::new(px(296.0), px(196.0)));
+        assert_eq!(
+            resize.window_size(Point::new(px(396.0), px(246.0))),
+            size(px(400.0), px(250.0))
+        );
+        assert_eq!(
+            resize.window_size(Point::new(px(296.0), px(196.0))),
+            size(px(300.0), px(200.0))
+        );
+    }
+
+    #[test]
+    fn grip_resize_stops_at_the_minimum_size() {
+        let resize = GripResize::new(size(px(300.0), px(200.0)), Point::new(px(296.0), px(196.0)));
+        assert_eq!(
+            resize.window_size(Point::new(px(-50.0), px(10.0))),
+            size(px(MIN_OVERLAY_SIZE.0), px(MIN_OVERLAY_SIZE.1))
+        );
+    }
 
     #[test]
     fn every_kind_has_its_own_config() {
