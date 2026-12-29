@@ -149,20 +149,6 @@ pub enum SizeSource {
     Unchanged,
 }
 
-impl SizeSource {
-    /// Each resize on Windows makes a `SetWindowPos` call, and the transparent window blinks.
-    /// Thus a window that has the correct size does not resize.
-    pub fn needs_resize(self, overlay_size: OverlaySize) -> bool {
-        match (self, overlay_size) {
-            (SizeSource::Config, _) => true,
-            // Only a resizable overlay gives its size to the config.
-            (SizeSource::Window, OverlaySize::Fixed(..)) => true,
-            (SizeSource::Window, OverlaySize::FromConfig) => false,
-            (SizeSource::Unchanged, _) => false,
-        }
-    }
-}
-
 /// Compares the config size and the window size with the size after the last frame.
 pub fn size_source(config: (f32, f32), window: (f32, f32), last: Option<(f32, f32)>) -> SizeSource {
     let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() <= 0.5 && (a.1 - b.1).abs() <= 0.5;
@@ -228,7 +214,7 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
             }
             OverlayAction::Keep => {
                 let handle = overlays[index.unwrap_or_default()].1;
-                let config_size = kind.window_size(&config);
+                let config_size = (window_config.width, window_config.height);
                 let last = synced_sizes
                     .iter()
                     .find(|(k, _)| *k == kind)
@@ -237,7 +223,9 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
                     let bounds = window.bounds();
                     let window_size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                     let source = size_source(config_size, window_size, last);
-                    if source.needs_resize(kind.size()) {
+                    // Each resize on Windows is a `SetWindowPos` call, and the transparent window
+                    // blinks. An overlay that fits its card resizes itself.
+                    if source == SizeSource::Config && kind.size() == OverlaySize::FromConfig {
                         window.resize(size(px(config_size.0), px(config_size.1)));
                         Bounds {
                             size: size(px(config_size.0), px(config_size.1)),
@@ -273,10 +261,8 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
                 window.x = f32::from(bounds.origin.x);
                 window.y = f32::from(bounds.origin.y);
             }
-            if kind.size() == OverlaySize::FromConfig {
-                window.width = f32::from(bounds.size.width);
-                window.height = f32::from(bounds.size.height);
-            }
+            window.width = f32::from(bounds.size.width);
+            window.height = f32::from(bounds.size.height);
         }
         if !closed_outside.is_empty() {
             m.save(cx);
@@ -288,10 +274,9 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
 /// list of open overlays.
 fn open_overlay(kind: OverlayKind, config: &OverlayConfig, model: &Entity<AppModel>, cx: &mut App) {
     let window_config = kind.window_config(config);
-    let (width, height) = kind.window_size(config);
     let bounds = Bounds {
         origin: point(px(window_config.x), px(window_config.y)),
-        size: size(px(width), px(height)),
+        size: size(px(window_config.width), px(window_config.height)),
     };
     let view_model = model.clone();
     let task = cx.open_window(
@@ -360,17 +345,6 @@ mod tests {
             size_source((400.0, 600.0), (200.0, 150.0), None),
             SizeSource::Config
         );
-    }
-
-    #[test]
-    fn only_a_wrong_size_needs_a_resize() {
-        let fixed = OverlaySize::Fixed(200.0, 100.0);
-        assert!(SizeSource::Config.needs_resize(fixed));
-        assert!(SizeSource::Config.needs_resize(OverlaySize::FromConfig));
-        assert!(SizeSource::Window.needs_resize(fixed));
-        assert!(!SizeSource::Window.needs_resize(OverlaySize::FromConfig));
-        assert!(!SizeSource::Unchanged.needs_resize(fixed));
-        assert!(!SizeSource::Unchanged.needs_resize(OverlaySize::FromConfig));
     }
 
     #[test]

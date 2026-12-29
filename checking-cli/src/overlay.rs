@@ -30,12 +30,6 @@ use crate::ui::{
 /// All overlays use the translucent card fill, so that the game shows through them.
 const FILL: CardFill = CardFill::Translucent;
 
-/// Size of the Laps Remaining overlay.
-pub const LAPS_REMAINING_SIZE: (f32, f32) = (235.0, 110.0);
-
-/// Size of the AVG, PUSH, LOW and MAX Laps Left overlays.
-pub const LAPS_LEFT_SIZE: (f32, f32) = (140.0, 120.0);
-
 /// Height of the row with the values of the scale ends.
 const LAP_FUEL_LABEL_ROW: f32 = 14.0;
 
@@ -55,14 +49,6 @@ const LAP_FUEL_CARD_MARGIN_Y: f32 = 10.0;
 
 /// Space between the fuel to add card and the lap fuel card.
 const LAP_FUEL_CARD_GAP: f32 = 4.0;
-
-/// Height that the lap fuel card adds to the fuel to add overlay.
-const LAP_FUEL_CARD_HEIGHT: f32 =
-    LAP_FUEL_CARD_GAP + LAP_FUEL_SCALE_HEIGHT + 2.0 * LAP_FUEL_CARD_MARGIN_Y;
-
-/// Fixed window size of the fuel to add overlay: the fuel to add card, and the lap fuel card below
-/// it.
-pub const FUEL_TO_ADD_OVERLAY_SIZE: (f32, f32) = (280.0, 240.0 + LAP_FUEL_CARD_HEIGHT);
 
 /// Height of the input history graph in the pedal overlay.
 const PEDAL_GRAPH_HEIGHT: f32 = 140.0;
@@ -96,8 +82,9 @@ pub enum OverlayKind {
 /// How the size of an overlay window is set.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OverlaySize {
-    /// The content has a fixed size, so the window does too.
-    Fixed(f32, f32),
+    /// The window takes the size of its card. The size depends on the fonts, so the overlay
+    /// measures the card after the layout.
+    FitContent,
     /// The user sets the size, and the config keeps it.
     FromConfig,
 }
@@ -164,26 +151,14 @@ impl OverlayKind {
 
     pub fn size(self) -> OverlaySize {
         match self {
-            Self::LapsRemaining => OverlaySize::Fixed(LAPS_REMAINING_SIZE.0, LAPS_REMAINING_SIZE.1),
-            Self::FuelToAdd => {
-                OverlaySize::Fixed(FUEL_TO_ADD_OVERLAY_SIZE.0, FUEL_TO_ADD_OVERLAY_SIZE.1)
-            }
-            Self::AvgLapsLeft | Self::PushLapsLeft | Self::LowLapsLeft | Self::MaxLapsLeft => {
-                OverlaySize::Fixed(LAPS_LEFT_SIZE.0, LAPS_LEFT_SIZE.1)
-            }
+            Self::LapsRemaining
+            | Self::FuelToAdd
+            | Self::AvgLapsLeft
+            | Self::PushLapsLeft
+            | Self::LowLapsLeft
+            | Self::MaxLapsLeft => OverlaySize::FitContent,
             Self::Relative | Self::Pedal | Self::RadarLeft | Self::RadarRight => {
                 OverlaySize::FromConfig
-            }
-        }
-    }
-
-    /// The window size: the fixed size of the content, or the size in the config.
-    pub fn window_size(self, config: &OverlayConfig) -> (f32, f32) {
-        match self.size() {
-            OverlaySize::Fixed(width, height) => (width, height),
-            OverlaySize::FromConfig => {
-                let window = self.window_config(config);
-                (window.width, window.height)
             }
         }
     }
@@ -218,6 +193,10 @@ impl Render for OverlayView {
         let content = {
             let state = model.state.lock().unwrap();
             render_content(self.kind, &state, config)
+        };
+        let content = match self.kind.size() {
+            OverlaySize::FitContent => fit_window_to(content),
+            OverlaySize::FromConfig => content,
         };
         let kind = self.kind;
         let close_model = self.model.clone();
@@ -294,6 +273,43 @@ impl GripResize {
             (mouse.y + self.offset.height).max(px(MIN_OVERLAY_SIZE.1)),
         )
     }
+}
+
+/// Puts the content at its own size in the top-left corner, and resizes the window to it.
+///
+/// All text in the content must be `whitespace_nowrap`. Otherwise a window that is too narrow
+/// wraps the text, and the content does not get wider.
+fn fit_window_to(content: AnyElement) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .items_start()
+        .child(
+            div().flex_none().relative().child(content).child(
+                canvas(
+                    |bounds, window, _| {
+                        if let Some(size) = fit_window_size(bounds.size, window.viewport_size()) {
+                            window.resize(size);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            ),
+        )
+        .into_any_element()
+}
+
+/// The window size for content of `content_size`, or `None` when the window has that size.
+///
+/// The window size is in whole device pixels, so it can differ from the content size by less
+/// than 1 px. A resize for that difference occurs on each frame, and the window blinks.
+fn fit_window_size(content_size: Size<Pixels>, viewport: Size<Pixels>) -> Option<Size<Pixels>> {
+    let target = size(content_size.width.ceil(), content_size.height.ceil());
+    let fits = (target.width - viewport.width).abs() <= px(1.0)
+        && (target.height - viewport.height).abs() <= px(1.0);
+    (!fits).then_some(target)
 }
 
 /// An empty element that follows the mouse in all of the window while the grip resizes it.
@@ -442,7 +458,6 @@ fn render_laps_left(
         None => (false, 0.0),
     };
     div()
-        .size_full()
         .p(px(1.0))
         .child(cards::render_laps_left_overlay_card(
             label,
@@ -1178,15 +1193,23 @@ mod tests {
     }
 
     #[test]
-    fn fixed_overlays_ignore_the_config_size() {
-        let mut config = OverlayConfig::default();
-        config.laps_remaining.width = 999.0;
+    fn fit_window_size_rounds_the_content_size_up() {
         assert_eq!(
-            OverlayKind::LapsRemaining.window_size(&config),
-            LAPS_REMAINING_SIZE
+            fit_window_size(size(px(287.3), px(133.6)), size(px(235.0), px(110.0))),
+            Some(size(px(288.0), px(134.0)))
         );
-        config.relative.window.width = 444.0;
-        assert_eq!(OverlayKind::Relative.window_size(&config).0, 444.0);
+    }
+
+    #[test]
+    fn fit_window_size_ignores_a_rounding_difference() {
+        assert_eq!(
+            fit_window_size(size(px(287.3), px(133.6)), size(px(287.33), px(133.33))),
+            None
+        );
+        assert_eq!(
+            fit_window_size(size(px(287.3), px(133.6)), size(px(290.0), px(134.0))),
+            Some(size(px(288.0), px(134.0)))
+        );
     }
 
     #[test]

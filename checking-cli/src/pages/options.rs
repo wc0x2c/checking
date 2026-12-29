@@ -19,7 +19,7 @@ use super::MainView;
 use super::relative::{DriverList, add_driver, remove_driver};
 use crate::app::AppModel;
 use crate::config::{MinimapMode, OverlayConfig};
-use crate::overlay::{FUEL_TO_ADD_OVERLAY_SIZE, LAPS_LEFT_SIZE, LAPS_REMAINING_SIZE, OverlayKind};
+use crate::overlay::OverlayKind;
 use crate::ui::{
     self, CAUTION_TEXT_COLOR, Color, GRAY, LIGHT_BLUE, LIGHT_GRAY, WHITE, heading, num, text,
 };
@@ -597,18 +597,10 @@ impl OptionsPage {
                     LIGHT_GRAY,
                 )
             })
-            .child(note(&format!(
-                "Note: Laps Remaining overlay has a fixed size of {:.0}x{:.0}px",
-                LAPS_REMAINING_SIZE.0, LAPS_REMAINING_SIZE.1
-            )))
-            .child(note(&format!(
-                "Note: Fuel to Add overlay has a fixed size of {:.0}x{:.0}px",
-                FUEL_TO_ADD_OVERLAY_SIZE.0, FUEL_TO_ADD_OVERLAY_SIZE.1
-            )))
-            .child(note(&format!(
-                "Note: AVG/PUSH/LOW/MAX Laps Left overlays have a fixed size of {:.0}x{:.0}px",
-                LAPS_LEFT_SIZE.0, LAPS_LEFT_SIZE.1
-            )));
+            .child(note(
+                "Note: The Laps Remaining, Fuel to Add and Laps Left overlays take the size of \
+                 their cards.",
+            ));
 
         for (name, kind, width, height) in [
             (

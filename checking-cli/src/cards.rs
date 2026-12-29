@@ -198,16 +198,23 @@ pub fn render_laps_left_overlay_card(
 ) -> Div {
     let (status_text, status_color) = status;
     ui::frame(fill.card_background(), Some((2.0, color)), 12.0)
-        .size_full()
         .flex()
         .flex_col()
-        .overflow_hidden()
-        .child(text(label.to_string(), 12.0, GRAY))
+        .child(text(label.to_string(), 12.0, GRAY).whitespace_nowrap())
         .child(
             num(format!("{laps:>5.1}"), LAPS_LEFT_SIZE_OVERLAY, color)
-                .font_weight(FontWeight::BOLD),
+                .font_weight(FontWeight::BOLD)
+                .whitespace_nowrap(),
         )
-        .child(text(status_text, 13.0, status_color).whitespace_nowrap())
+        // The status text changes length. With no width of its own, it does not change the width
+        // of the card, and the overlay window does not resize.
+        .child(
+            text(status_text, 13.0, status_color)
+                .whitespace_nowrap()
+                .w_0()
+                .min_w_full()
+                .overflow_hidden(),
+        )
 }
 
 /// The values of one fuel rate on the fuel to add card. A value of 0 means that the rate is not
