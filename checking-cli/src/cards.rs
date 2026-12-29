@@ -320,7 +320,7 @@ pub fn render_fuel_to_add_card(
                         .items_center()
                         .justify_center()
                         .child(text(
-                            format!("{pit_sv_fuel:.1}L / {fuel_capacity:.1}L"),
+                            format!("{pit_sv_fuel:.1} L / {fuel_capacity:.1} L"),
                             12.0,
                             WHITE,
                         )),
