@@ -1,6 +1,8 @@
 mod fuel_limit;
+pub mod ibt;
 #[cfg(windows)]
 mod irsdk;
+pub mod ride_height;
 
 pub use fuel_limit::{fuel_capacity, session_max_fuel_ltr};
 
