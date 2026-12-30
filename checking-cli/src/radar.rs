@@ -49,19 +49,16 @@ pub fn analyze_radar(
     }
 
     let track_length = frame.track_length_meters;
-    let Some(player) = frame
+    let player = frame
         .drivers
         .iter()
-        .find(|d| d.car_idx == frame.player_car_idx)
-    else {
-        return (None, None);
-    };
+        .find(|d| d.car_idx == frame.player_car_idx);
 
     // Candidate cars, nearest first. iRacing reports that a car is alongside,
     // but not which car. Thus sort by the absolute longitudinal distance and
     // take the nearest cars.
     let mut candidates: Vec<(f32, i32)> = Vec::new();
-    if track_length > 0.0 {
+    if let Some(player) = player.filter(|_| track_length > 0.0) {
         for driver in &frame.drivers {
             if driver.car_idx == frame.player_car_idx
                 || driver.is_pace_car != 0
@@ -87,7 +84,7 @@ pub fn analyze_radar(
     let build = |slot: Option<(f32, i32)>, count: usize| {
         // A marker in the center keeps the indicator visible when the code
         // cannot identify the car but iRacing reports one.
-        let (offset_m, class_id) = slot.unwrap_or((0.0, player.car_class_id));
+        let (offset_m, class_id) = slot.unwrap_or((0.0, player.map_or(0, |p| p.car_class_id)));
         RadarTarget {
             offset_m,
             length_m: state.car_length_for(class_id, fallback_car_length_m),
@@ -121,10 +118,12 @@ pub fn analyze_radar(
 /// The strip goes from `range_m` in front (top) to `range_m` behind (bottom).
 /// The car is from `offset_m - length_m / 2` to `offset_m + length_m / 2`. The
 /// same linear metres to pixels transform maps both edges, and the result is
-/// clipped to the strip. Thus a car that is partly in range shows partly, and
-/// it moves off the edge when it leaves.
+/// clipped to the strip. Thus a car that is partly in range shows partly.
 ///
-/// Returns `None` when the car is fully outside the strip.
+/// iRacing reports a target as alongside, so an empty strip would be wrong. A
+/// car that is out of range thus shows at the edge.
+///
+/// Returns `None` when the strip has no size.
 pub fn bar_bounds_px(target: &RadarTarget, range_m: f32, height_px: f32) -> Option<(f32, f32)> {
     if range_m <= 0.0 || height_px <= 0.0 {
         return None;
@@ -135,13 +134,9 @@ pub fn bar_bounds_px(target: &RadarTarget, range_m: f32, height_px: f32) -> Opti
     let to_px = |m: f32| (range_m - m) / (2.0 * range_m) * height_px;
 
     let half = target.length_m.max(0.0) / 2.0;
-    let top = to_px(target.offset_m + half);
-    let bottom = to_px(target.offset_m - half);
-
-    // Fully outside the strip: there is nothing to draw.
-    if bottom <= 0.0 || top >= height_px {
-        return None;
-    }
+    let offset_m = target.offset_m.clamp(-range_m, range_m);
+    let top = to_px(offset_m + half);
+    let bottom = to_px(offset_m - half);
 
     let clipped_top = top.max(0.0);
     let clipped_bottom = bottom.min(height_px);
@@ -281,6 +276,17 @@ mod tests {
     }
 
     #[test]
+    fn a_reported_car_shows_without_the_driver_list() {
+        let state = state_with(LR_CAR_LEFT, vec![]);
+        let center = RadarTarget {
+            offset_m: 0.0,
+            length_m: 4.5,
+            count: 1,
+        };
+        assert_eq!(analyze_radar(&state, 4.5), (Some(center), None));
+    }
+
+    #[test]
     fn a_far_car_does_not_hide_the_car_alongside() {
         let mut off_track = driver(1, 0.5002, 1);
         off_track.track_surface = 0;
@@ -367,9 +373,11 @@ mod tests {
     }
 
     #[test]
-    fn car_fully_out_of_range_is_hidden() {
-        assert!(bar_bounds_px(&target(20.0, 5.0), 8.0, H).is_none());
-        assert!(bar_bounds_px(&target(-20.0, 5.0), 8.0, H).is_none());
+    fn a_reported_car_out_of_range_shows_at_the_edge() {
+        // A 120 px strip for ±8 m is 7.5 px/m, so half of a 5 m car is 18.75 px.
+        let bar = |offset_m| bar_bounds_px(&target(offset_m, 5.0), 8.0, H);
+        assert_eq!(bar(12.0), Some((0.0, 18.75)));
+        assert_eq!(bar(-12.0), Some((101.25, H)));
     }
 
     #[test]

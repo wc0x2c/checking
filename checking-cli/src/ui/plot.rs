@@ -15,7 +15,7 @@ use gpui_component::plot::{
     AxisLabelSide, AxisText, Curve, Grid, IntoPlot, PathCaches, Plot, PlotAxis, TooltipState,
 };
 
-use super::paint::{Anchor, Painter, pt, rect};
+use super::paint::{Anchor, Painter, pt};
 use super::{Color, GRAY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,8 +91,9 @@ pub struct Range {
 /// Fraction of the data span that the y axis adds above and below the data.
 const Y_PADDING: f64 = 0.05;
 
-/// A span smaller than this part of the values is only the rounding error of `f32` telemetry.
-const MIN_RELATIVE_SPAN: f64 = 1e-6;
+/// A span smaller than this part of the values is only the rounding error of `f32` telemetry. The fuel
+/// of a lap is the difference of two much larger fuel levels, so its relative error is larger too.
+const MIN_RELATIVE_SPAN: f64 = 1e-4;
 
 /// The axis ranges for the values. Returns `None` when there are no values.
 ///
@@ -161,15 +162,16 @@ pub fn tick_decimals(step: f64) -> usize {
 
 const MARGIN_LEFT: f32 = 52.0;
 const MARGIN_BOTTOM: f32 = 28.0;
-const MARGIN_TOP: f32 = 8.0;
+const LEGEND_HEIGHT: f32 = 15.0;
+const MARGIN_TOP: f32 = LEGEND_HEIGHT + 8.0;
 const MARGIN_RIGHT: f32 = 12.0;
 const GRID_COLOR: Color = Color::rgb(45, 45, 55);
 const AXIS_TEXT_COLOR: Color = GRAY;
 const TICK_FONT: f32 = 10.0;
 const LEGEND_FONT: f32 = 11.0;
-const LEGEND_ROW: f32 = 15.0;
-/// Hides the lines behind the legend.
-const LEGEND_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
+const LEGEND_LINE_WIDTH: f32 = 14.0;
+/// Space between two legend entries.
+const LEGEND_GAP: f32 = 16.0;
 const DASH_LENGTH: f32 = 6.0;
 const HOVER_DOT_SIZE: f32 = 7.0;
 const SINGLE_POINT_RADIUS: f32 = 3.0;
@@ -298,38 +300,26 @@ impl LapChart {
         }
     }
 
-    fn paint_legend(&self, painter: &mut Painter, area: Bounds<Pixels>) {
-        let (left, top) = (f32::from(area.left()), f32::from(area.top()));
-        // The text is wider than this estimate only for wide letters, and it is still readable then.
-        let longest = self.series.iter().map(|s| s.legend.chars().count()).max();
-        let text_width = longest.unwrap_or(0) as f32 * LEGEND_FONT * 0.6;
-        let rows_height = self.series.len() as f32 * LEGEND_ROW;
-        painter.rect_filled(
-            rect(
-                left + 4.0,
-                top + 2.0,
-                left + 32.0 + text_width,
-                top + 6.0 + rows_height,
-            ),
-            3.0,
-            LEGEND_BACKGROUND_COLOR,
-        );
-        let mut row_center = top + 4.0 + LEGEND_ROW / 2.0;
+    /// Paints the legend in one row above the plot area, so that it does not hide a line.
+    fn paint_legend(&self, painter: &mut Painter, left: f32, top: f32) {
+        let center = top + LEGEND_HEIGHT / 2.0;
+        let mut x = left;
         for series in &self.series {
             painter.line(
-                pt(left + 8.0, row_center),
-                pt(left + 22.0, row_center),
+                pt(x, center),
+                pt(x + LEGEND_LINE_WIDTH, center),
                 2.0,
                 series.color,
             );
-            painter.text(
-                pt(left + 28.0, row_center),
+            x += LEGEND_LINE_WIDTH + 6.0;
+            x += painter.text(
+                pt(x, center),
                 Anchor::LeftCenter,
                 series.legend.clone(),
                 LEGEND_FONT,
                 series.color,
             );
-            row_center += LEGEND_ROW;
+            x += LEGEND_GAP;
         }
     }
 }
@@ -379,7 +369,11 @@ impl Plot for LapChart {
         }
 
         self.paint_series(&layout, area, window, cx);
-        self.paint_legend(&mut Painter::new(window, cx), area);
+        self.paint_legend(
+            &mut Painter::new(window, cx),
+            f32::from(area.left()),
+            f32::from(bounds.top()),
+        );
     }
 
     fn tooltip_state(
@@ -522,7 +516,10 @@ mod tests {
 
     #[test]
     fn axis_range_does_not_zoom_in_on_rounding_errors() {
-        let range = axis_range([2.5, 2.5 + f64::from(f32::EPSILON)], Y_PADDING).unwrap();
+        // The fuel of two equal laps, from fuel levels near 60 L.
+        let laps = [60.0f32 - 57.4, 57.4 - 54.8].map(f64::from);
+        assert_ne!(laps[0], laps[1]);
+        let range = axis_range(laps, Y_PADDING).unwrap();
         assert!(range.max - range.min >= 1.0, "{range:?}");
     }
 

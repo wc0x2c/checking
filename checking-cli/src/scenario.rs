@@ -4,7 +4,7 @@
 //! the LOW, AVG, PUSH and MAX estimates have numbers. It also has a
 //! `latest_frame` with the fuel and lap counts, and capacity fields that agree.
 
-use checking_fuel::{AppState, LapData};
+use checking_fuel::{AppState, LapData, PlanStart};
 use checking_protocol::TelemetryFrame;
 
 /// A prepared race situation.
@@ -184,6 +184,10 @@ fn build_state(s: RaceSetup) -> AppState {
     state.laps_down = (s.leader_lap - s.current_lap).max(0);
     state.lap_start_fuel = s.fuel_level;
     state.last_fuel_level = s.fuel_level;
+    state.plan_start = PlanStart {
+        fuel_level: s.fuel_level,
+        lap_position: state.get_current_lap_fractional(),
+    };
 
     // Usually the app detects the capacity from the telemetry. Set it here, so
     // that `get_fuel_capacity()` returns the correct value.

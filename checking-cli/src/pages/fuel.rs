@@ -7,7 +7,7 @@
 //! Each section keeps its space when it has no data. Thus, when telemetry arrives during a race, the
 //! text on the page changes but nothing moves.
 
-use checking_fuel::{AppState, SimulationResult};
+use checking_fuel::AppState;
 use gpui::{
     Div, FontWeight, IntoElement, ParentElement, Styled, canvas, div, prelude::FluentBuilder as _,
     px,
@@ -167,18 +167,19 @@ pub fn stint_edges(current_lap: f32, pit_laps: &[i32], total_laps: i32) -> Vec<f
 /// The use marker of a lap in the lap table, from the strategies that count it.
 pub fn use_marker(is_avg: bool, is_push: bool, is_low: bool) -> &'static str {
     match (is_avg, is_push, is_low) {
+        (true, true, true) => "AVG+PUSH+LOW",
         (true, true, false) => "AVG+PUSH",
         (true, false, true) => "AVG+LOW",
         (true, false, false) => "AVG",
+        (false, true, true) => "PUSH+LOW",
         (false, true, false) => "PUSH",
         (false, false, true) => "LOW",
-        _ => "",
+        (false, false, false) => "",
     }
 }
 
 pub fn render(
     state: &AppState,
-    sim_results: Option<&[SimulationResult; 4]>,
     extra_liters: f32,
     fuel_tank_pct: Option<f32>,
     pit_now_hold: &mut PitNowHold,
@@ -225,7 +226,6 @@ pub fn render(
                             &analysis,
                             pit_now,
                             outcomes,
-                            sim_results,
                             fuel_capacity,
                             extra_liters,
                         )),
@@ -240,7 +240,8 @@ fn render_fuel_rates(rates: &crate::strategy::Rates, total_laps: i32) -> Div {
     let short_lap_count = ((total_laps as f32 * 0.05).ceil() as usize).max(3);
     div()
         .flex()
-        .gap(px(16.0))
+        .flex_wrap()
+        .gap_x(px(16.0))
         .child(text("Fuel/Lap:", 14.0, GRAY))
         .child(num(
             format!("LOW: {} ({short_lap_count} laps)", rate_text(rates.low)),
@@ -292,7 +293,23 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
         12.0,
     )
     .rounded(px(8.0))
-    .child(ui::heading("📈 FUEL USAGE PER LAP", 16.0, HEADER_TEXT_COLOR).mb(px(4.0)));
+    .child(
+        div()
+            .flex()
+            .items_baseline()
+            .justify_between()
+            .mb(px(4.0))
+            .child(ui::heading(
+                "📈 FUEL USAGE PER LAP",
+                16.0,
+                HEADER_TEXT_COLOR,
+            ))
+            .child(text(
+                "Vertical lines: yellow = pit stop, red = PUSH lap, green = LOW lap",
+                12.0,
+                GRAY,
+            )),
+    );
     if filtered.is_empty() {
         return frame.child(plot::empty_chart(
             CHART_HEIGHT,
@@ -361,8 +378,8 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
             id: "fuel-per-lap".into(),
             series,
             markers,
-            x_label: None,
-            y_label: None,
+            x_label: Some("Lap".into()),
+            y_label: Some("L/lap".into()),
         }
         .render(CHART_HEIGHT),
     )
@@ -373,7 +390,6 @@ fn render_timeline_panel(
     analysis: &crate::strategy::StrategyAnalysis,
     pit_now: Option<PitNow>,
     outcomes: [Option<&StrategyOutcome>; 4],
-    sim_results: Option<&[SimulationResult; 4]>,
     fuel_capacity: f32,
     extra_liters: f32,
 ) -> Div {
@@ -391,17 +407,9 @@ fn render_timeline_panel(
                 GRAY,
             ));
     }
-    let current_fuel = state.latest_frame.fuel_level;
     let current_lap = state.get_current_lap_fractional();
-    let simulate = |rate: f32| {
-        checking_fuel::simulate_race_strategy(
-            current_fuel,
-            current_lap,
-            total_laps,
-            rate,
-            fuel_capacity,
-        )
-    };
+    let simulate =
+        |rate: f32| crate::strategy::simulate_plan(state, rate, fuel_capacity, extra_liters);
 
     // One row for each fuel rate, and the calculated budget row. All values come from the outcomes,
     // so that the chart agrees with the overlays.
@@ -415,8 +423,7 @@ fn render_timeline_panel(
     .enumerate()
     .filter_map(|(i, (name, color))| {
         let o = outcomes[i]?;
-        // The cached simulation of the frame is for the same four rates.
-        let sim = sim_results.map_or_else(|| simulate(o.fuel_per_lap), |cached| cached[i].clone());
+        let sim = simulate(o.fuel_per_lap);
         let window =
             crate::strategy::compute_pit_window(state, o.fuel_per_lap, fuel_capacity, extra_liters)
                 .map(|w| (w.earliest_lap, w.latest_lap));
@@ -562,7 +569,7 @@ fn paint_stint_timeline(
         painter.text(
             pt(left + TIMELINE_LABEL_W - 8.0, mid),
             Anchor::RightCenter,
-            format!("{:.3}", row.fuel_per_lap),
+            format!("{:.3} L", row.fuel_per_lap),
             11.0,
             dim,
         );
@@ -647,6 +654,13 @@ fn paint_stint_timeline(
         pt(track_x0 + track_w, axis_y),
         1.0,
         CHART_STROKE_COLOR,
+    );
+    painter.text(
+        pt(track_x0 - 8.0, axis_y + 5.0),
+        Anchor::RightTop,
+        "Lap",
+        9.0,
+        dim,
     );
     let step = lap_tick_step(total_laps) as usize;
     for lap in (0..=total_laps.max(0)).step_by(step.max(1)) {
@@ -874,6 +888,9 @@ mod tests {
 
     #[test]
     fn use_marker_names_the_strategies() {
+        // The first lap is the only lap of all strategies.
+        assert_eq!(use_marker(true, true, true), "AVG+PUSH+LOW");
+        assert_eq!(use_marker(false, true, true), "PUSH+LOW");
         assert_eq!(use_marker(true, true, false), "AVG+PUSH");
         assert_eq!(use_marker(true, false, true), "AVG+LOW");
         assert_eq!(use_marker(false, false, true), "LOW");

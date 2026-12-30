@@ -3,6 +3,7 @@
 //! iRacing writes to the memory while this code reads it, and a different program can make memory
 //! with the same name. Thus each offset and size from the memory is checked before use.
 
+use crate::session_info::decode_text;
 use anyhow::{Context, Result, anyhow, ensure};
 use deku::ctx::Endian;
 use deku::prelude::*;
@@ -234,22 +235,6 @@ fn newest_buffer(header: &Header) -> Result<(usize, RowBuffer)> {
         .take(header.row_buffer_count as usize)
         .max_by_key(|(_, buffer)| buffer.tick_count)
         .ok_or_else(|| anyhow!("iRacing has no telemetry buffers"))
-}
-
-/// Reads text up to the first zero byte. iRacing writes UTF-8 or Windows-1252.
-fn decode_text(bytes: &[u8]) -> String {
-    let text = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
-    match str::from_utf8(text) {
-        Ok(text) => text.to_owned(),
-        // YAML does not permit the control characters that the bytes 0x80 to 0x9F become.
-        Err(_) => text
-            .iter()
-            .map(|&byte| match byte {
-                0x80..=0x9F => char::REPLACEMENT_CHARACTER,
-                _ => char::from(byte),
-            })
-            .collect(),
-    }
 }
 
 /// The values of one telemetry tick. A method returns `None` if the car or the session does not
@@ -545,7 +530,10 @@ mod tests {
         for (bytes, expected) in [
             (&b"new\0 old text"[..], "new"),
             ("Jos\u{e9}".as_bytes(), "Jos\u{e9}"),
-            (b"Jos\xE9 \x80", "Jos\u{e9} \u{FFFD}"),
+            (
+                b"Jos\xE9 \x8Ei\x9Eka \x81",
+                "Jos\u{e9} \u{17D}i\u{17E}ka \u{FFFD}",
+            ),
         ] {
             let memory = FakeMemory::new(bytes, &[]);
             assert_eq!(IrSdkClient::new(&memory).session_info().unwrap(), expected);

@@ -9,11 +9,12 @@ mod relative;
 mod sender;
 mod telemetry;
 
-use checking_fuel::{AppState, SimulationResult};
+use checking_fuel::AppState;
 use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    Render, StatefulInteractiveElement, Styled, Window, div, px,
+    Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tab::{Tab, TabBar};
 
 use crate::app::AppModel;
@@ -60,51 +61,14 @@ impl Page {
     }
 }
 
-/// The input that the race simulations use. The simulations are slow, so the Fuel page calculates
-/// them again only when this key changes.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SimulationKey {
-    current_lap: i32,
-    /// The fuel level in 0.1 L, so that a small change of the fuel does not calculate again.
-    fuel_level_tenths: i32,
-    total_laps: i32,
-}
-
-impl SimulationKey {
-    pub fn of(state: &AppState) -> Self {
-        Self {
-            current_lap: state.latest_frame.lap_current,
-            fuel_level_tenths: (state.latest_frame.fuel_level * 10.0) as i32,
-            total_laps: state.get_effective_total_laps(),
-        }
-    }
-}
-
-/// The four race simulations (LOW, AVG, PUSH, MAX), or `None` before the estimates have data.
-fn compute_simulations(state: &AppState) -> Option<[SimulationResult; 4]> {
-    let total_laps = state.get_effective_total_laps();
-    let rates = [
-        state.avg_fuel_low_pct_of_total(total_laps)?,
-        state.avg_fuel_pct_of_total(total_laps)?,
-        state.avg_fuel_push_pct_of_total(total_laps)?,
-        state.max_fuel_usage()?,
-    ];
-    Some(checking_fuel::compute_all_simulations(
-        state.latest_frame.fuel_level,
-        state.get_current_lap_fractional(),
-        total_laps,
-        state.get_fuel_capacity(),
-        rates,
-    ))
-}
-
 pub struct MainView {
     model: Entity<AppModel>,
     page: Page,
+    /// The scroll position of each page, in the order of [`Page::ALL`].
+    scroll: [ScrollHandle; Page::ALL.len()],
     bars: bars::BarsPage,
     telemetry: Entity<telemetry::TelemetryPage>,
     options: options::OptionsPage,
-    simulation_cache: Option<(SimulationKey, Option<[SimulationResult; 4]>)>,
     pit_now_hold: fuel::PitNowHold,
 }
 
@@ -117,24 +81,12 @@ impl MainView {
         Self {
             model,
             page: Page::Fuel,
+            scroll: Default::default(),
             bars,
             telemetry,
             options,
-            simulation_cache: None,
             pit_now_hold: fuel::PitNowHold::default(),
         }
-    }
-
-    fn simulations(&mut self, state: &AppState) -> Option<&[SimulationResult; 4]> {
-        let key = SimulationKey::of(state);
-        if self
-            .simulation_cache
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != key)
-        {
-            self.simulation_cache = Some((key, compute_simulations(state)));
-        }
-        self.simulation_cache.as_ref().and_then(|(_, r)| r.as_ref())
     }
 }
 
@@ -209,17 +161,13 @@ impl Render for MainView {
                 render_connection_status(&state, &config.listen_address).into_any_element();
             let error_count = state.parse_errors.len();
             let page = match self.page {
-                Page::Fuel => {
-                    let simulations = self.simulations(&state).cloned();
-                    fuel::render(
-                        &state,
-                        simulations.as_ref(),
-                        config.extra_liters,
-                        config.fuel_tank_pct,
-                        &mut self.pit_now_hold,
-                    )
-                    .into_any_element()
-                }
+                Page::Fuel => fuel::render(
+                    &state,
+                    config.extra_liters,
+                    config.fuel_tank_pct,
+                    &mut self.pit_now_hold,
+                )
+                .into_any_element(),
                 Page::Bars => self.bars.render(config.arb, window, cx).into_any_element(),
                 Page::Telemetry => self.telemetry.clone().into_any_element(),
                 Page::Debug => debug::render(&state).into_any_element(),
@@ -260,13 +208,19 @@ impl Render for MainView {
             .child(tab_bar)
             .child(
                 div()
-                    // Each page has its own scroll position.
-                    .id(("page", selected))
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .pt(px(4.0))
-                    .child(page),
+                    .child(
+                        div()
+                            .id(("page", selected))
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll[selected])
+                            .pt(px(4.0))
+                            .child(page),
+                    )
+                    .vertical_scrollbar(&self.scroll[selected]),
             )
             .font_weight(FontWeight::NORMAL)
     }
@@ -306,28 +260,5 @@ mod tests {
             state.laps_down = laps_down;
             assert_eq!(lap_text(&state), text);
         }
-    }
-
-    #[test]
-    fn simulation_key_ignores_small_fuel_changes() {
-        let mut state = AppState::new();
-        state.latest_frame.fuel_level = 20.01;
-        let a = SimulationKey::of(&state);
-        state.latest_frame.fuel_level = 20.04;
-        assert_eq!(a, SimulationKey::of(&state));
-        state.latest_frame.fuel_level = 20.2;
-        assert_ne!(a, SimulationKey::of(&state));
-    }
-
-    #[test]
-    fn no_simulations_without_lap_data() {
-        let state = crate::scenario::Scenario::NoData.build();
-        assert!(compute_simulations(&state).is_none());
-    }
-
-    #[test]
-    fn simulations_with_lap_data() {
-        let state = crate::scenario::Scenario::MidRace.build();
-        assert!(compute_simulations(&state).is_some());
     }
 }

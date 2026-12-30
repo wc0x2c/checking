@@ -113,10 +113,10 @@ impl LapTrace {
         let weight_jacker = points.iter().filter_map(|p| p.weight_jacker);
         let weight_jacker_range = axis_range(weight_jacker.chain(WEIGHT_JACKER_LIMITS), 0.1)?;
         let dips = std::array::from_fn(|corner| {
-            dip_segments(
+            segments(
                 samples
                     .iter()
-                    .map(|sample| by_corner(sample.ride_height_mm)[corner]),
+                    .map(|sample| by_corner(sample.ride_height_mm)[corner] <= DIP_HEIGHT_MM),
             )
         });
         Some(Self {
@@ -176,13 +176,10 @@ fn lap_percent(lap_fraction: f32, index: usize, count: usize) -> f64 {
     }
 }
 
-/// The index ranges of consecutive heights at or below [`DIP_HEIGHT_MM`].
-fn dip_segments(heights_mm: impl Iterator<Item = f32>) -> Vec<IndexRange<usize>> {
+/// The index ranges of consecutive `true` values.
+fn segments(values: impl Iterator<Item = bool>) -> Vec<IndexRange<usize>> {
     let mut segments: Vec<IndexRange<usize>> = Vec::new();
-    for (index, height) in heights_mm.enumerate() {
-        if height > DIP_HEIGHT_MM || height.is_nan() {
-            continue;
-        }
+    for (index, _) in values.enumerate().filter(|(_, value)| *value) {
         match segments.last_mut() {
             Some(segment) if segment.end == index => segment.end += 1,
             _ => segments.push(index..index + 1),
@@ -193,7 +190,7 @@ fn dip_segments(heights_mm: impl Iterator<Item = f32>) -> Vec<IndexRange<usize>>
 
 const MARGIN_LEFT: f32 = 52.0;
 const MARGIN_RIGHT: f32 = 12.0;
-const MARGIN_TOP: f32 = 8.0;
+const MARGIN_TOP: f32 = 14.0;
 const MARGIN_BOTTOM: f32 = 28.0;
 const PANEL_GAP: f32 = 12.0;
 /// Height of the row that shows the dips of one corner.
@@ -231,47 +228,48 @@ impl LapTraceChart {
         cx: &mut App,
     ) {
         let caches = PathCaches::for_paint("lap-trace", window, cx);
+        let mut slot = 0;
         let mut paint_line =
-            |slot: usize,
+            |corner: usize,
              panel: &Panel,
              color: Color,
              value: fn(&TracePoint, usize) -> Option<f64>| {
-                let x_trace = self.trace.clone();
-                let y_trace = self.trace.clone();
-                let x = panel.x.clone();
-                let y = panel.y.clone();
-                let line = Line::new()
-                    .data(0..self.trace.points.len())
-                    .x(move |&index| {
-                        x.tick(&x_trace.points[index].x)
-                            .filter(|position| position.is_finite())
-                    })
-                    .y(move |&index| {
-                        let value = value(&y_trace.points[index], slot)?;
-                        y.tick(&value).filter(|position| position.is_finite())
-                    })
-                    .stroke(color)
-                    .stroke_width(px(LINE_WIDTH))
-                    .curve(Curve::Linear);
                 let area = panel.area + origin;
-                caches.update(cx, |caches, _| {
-                    line.paint_cached(&area, caches.slot(slot), window);
-                });
+                let positions: Vec<Option<Point<Pixels>>> = self
+                    .trace
+                    .points
+                    .iter()
+                    .map(|point| {
+                        Some(panel.position(point.x, value(point, corner)?)? - panel.area.origin)
+                    })
+                    .collect();
+                // `Line` joins the points on the two sides of a point without a position. Draw one
+                // line for each part, so that missing values make a gap.
+                for part in segments(positions.iter().map(Option::is_some)) {
+                    let line = Line::new()
+                        .data(positions[part].iter().copied().flatten())
+                        .x(|position| Some(position.x.into()))
+                        .y(|position| Some(position.y.into()))
+                        .stroke(color)
+                        .stroke_width(px(LINE_WIDTH))
+                        .curve(Curve::Linear);
+                    caches.update(cx, |caches, _| {
+                        line.paint_cached(&area, caches.slot(slot), window);
+                    });
+                    slot += 1;
+                }
             };
         for (index, corner) in CORNERS.iter().enumerate() {
             paint_line(index, &layout.height, corner.color, |point, corner| {
                 Some(point.height_mm[corner])
             });
         }
-        paint_line(CORNERS.len(), &layout.speed, LIGHT_GRAY, |point, _| {
+        paint_line(0, &layout.speed, LIGHT_GRAY, |point, _| {
             Some(point.speed_kmh)
         });
-        paint_line(
-            CORNERS.len() + 1,
-            &layout.weight_jacker,
-            LIGHT_GRAY,
-            |point, _| point.weight_jacker,
-        );
+        paint_line(0, &layout.weight_jacker, LIGHT_GRAY, |point, _| {
+            point.weight_jacker
+        });
     }
 
     /// Paints a red dot on the line at the lowest point of each dip, and a red mark in the row of
@@ -366,8 +364,8 @@ impl Plot for LapTraceChart {
             (&layout.weight_jacker, self.trace.weight_jacker_label()),
         ] {
             painter.text(
-                panel.area.origin + origin + pt(6.0, 0.0),
-                Anchor::LeftTop,
+                panel.area.origin + origin,
+                Anchor::LeftBottom,
                 label,
                 FONT_SIZE,
                 GRAY,
@@ -489,9 +487,12 @@ fn height_text(height_mm: f64) -> String {
 }
 
 /// A height with one decimal. A height a little above 0 is "<0.1", because "0.0" looks like a dip.
+/// A height a little below 0 is "0.0" and not "-0.0".
 pub fn millimeters_text(height_mm: f64) -> String {
     if height_mm > 0.0 && height_mm < 0.05 {
         "<0.1".to_string()
+    } else if height_mm.abs() < 0.05 {
+        "0.0".to_string()
     } else {
         format!("{height_mm:.1}")
     }
@@ -665,9 +666,16 @@ mod tests {
     };
 
     #[test]
-    fn dip_segments_join_consecutive_samples() {
-        let heights = [0.0, 1.0, -1.0, -2.0, 0.1, f32::NAN, -0.5];
-        assert_eq!(dip_segments(heights.into_iter()), vec![0..1, 2..4, 6..7]);
+    fn segments_join_consecutive_values() {
+        let values = [true, false, true, true, false, false, true];
+        assert_eq!(segments(values.into_iter()), vec![0..1, 2..4, 6..7]);
+    }
+
+    #[test]
+    fn a_missing_height_ends_a_dip() {
+        let trace = LapTrace::new(&[-1.0, f32::NAN, -1.0].map(|height| sample(0.5, height)))
+            .expect("the lap has samples");
+        assert_eq!(trace.dips[0], [0..1, 2..3]);
     }
 
     #[test]
@@ -774,6 +782,7 @@ mod tests {
     fn height_text_names_a_dip() {
         assert_eq!(height_text(-1.25), "-1.2 mm (dip)");
         assert_eq!(height_text(0.0), "0.0 mm (dip)");
+        assert_eq!(height_text(-0.04), "0.0 mm (dip)");
         assert_eq!(height_text(0.04), "<0.1 mm");
         assert_eq!(height_text(3.0), "3.0 mm");
         assert_eq!(height_text(f64::NAN), "-");

@@ -134,7 +134,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Draws one line of text whose `anchor` point is at `position`.
+    /// Draws one line of text whose `anchor` point is at `position`. Returns the width of the text.
     pub fn text(
         &mut self,
         position: Point<Pixels>,
@@ -142,10 +142,10 @@ impl<'a> Painter<'a> {
         content: impl Into<SharedString>,
         font_size: f32,
         color: Color,
-    ) {
+    ) -> f32 {
         let content: SharedString = content.into();
         if content.is_empty() {
-            return;
+            return 0.0;
         }
         let run = TextRun {
             len: content.len(),
@@ -160,10 +160,11 @@ impl<'a> Painter<'a> {
             .text_system()
             .shape_line(content, px(font_size), &[run], None);
         let line_height = font_size * LINE_HEIGHT_FACTOR;
+        let width = f32::from(shaped.width);
         let (left, top) = anchor.origin(
             f32::from(position.x),
             f32::from(position.y),
-            f32::from(shaped.width),
+            width,
             line_height,
         );
         let _ = shaped.paint(
@@ -174,6 +175,7 @@ impl<'a> Painter<'a> {
             self.window,
             self.cx,
         );
+        width
     }
 }
 

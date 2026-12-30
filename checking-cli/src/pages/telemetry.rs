@@ -30,7 +30,8 @@ use crate::ui::{self, Color, GRAY, HEADER_TEXT_COLOR, LIGHT_GRAY, WHITE, heading
 const FILE_SELECT_WIDTH: f32 = 520.0;
 const ROW_HEIGHT: f32 = 24.0;
 /// The page fills the window. If the window is too low for this height, the page scrolls.
-const MIN_PAGE_HEIGHT: f32 = 660.0;
+/// At this height, the table shows approximately 10 laps.
+const MIN_PAGE_HEIGHT: f32 = 860.0;
 const CHART_CARD_HEIGHT: f32 = 460.0;
 
 const CHART_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
@@ -171,7 +172,7 @@ fn lap_time_text(seconds: f64) -> String {
     if minutes > 0 {
         format!("{minutes}:{seconds:05.2}")
     } else {
-        format!("{seconds:.2}")
+        format!("{seconds:.2} s")
     }
 }
 
@@ -460,9 +461,11 @@ impl TelemetryPage {
                 )
                 .child(self.render_recording_info())
                 .child(
-                    Button::new("telemetry-refresh")
-                        .label("Refresh")
-                        .on_click(cx.listener(|page, _, window, cx| page.refresh(window, cx))),
+                    div().flex_none().child(
+                        Button::new("telemetry-refresh")
+                            .label("Refresh")
+                            .on_click(cx.listener(|page, _, window, cx| page.refresh(window, cx))),
+                    ),
                 ),
         )
     }
@@ -471,6 +474,7 @@ impl TelemetryPage {
         let info = div()
             .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_baseline()
             .gap(px(16.0));
@@ -482,12 +486,12 @@ impl TelemetryPage {
         } else {
             "Open setup"
         };
-        info.child(heading(
-            loaded.recording.track_name.clone(),
-            18.0,
-            HEADER_TEXT_COLOR,
-        ))
-        .child(text(setup, 14.0, LIGHT_GRAY))
+        info.child(
+            heading(loaded.recording.track_name.clone(), 18.0, HEADER_TEXT_COLOR)
+                .min_w_0()
+                .truncate(),
+        )
+        .child(text(setup, 14.0, LIGHT_GRAY).flex_none())
     }
 
     fn render_lap_list(&self, loaded: &LoadedRecording, cx: &mut Context<Self>) -> Div {
@@ -596,7 +600,9 @@ fn render_chart(lap: &LapRow, selected: &SelectedLap) -> Div {
     .child(
         div()
             .flex()
+            .flex_wrap()
             .justify_between()
+            .gap_x(px(20.0))
             .mb(px(4.0))
             .child(
                 div()
@@ -837,7 +843,7 @@ mod tests {
 
     #[test]
     fn lap_time_text_adds_minutes_from_60_seconds() {
-        assert_eq!(lap_time_text(24.93), "24.93");
+        assert_eq!(lap_time_text(24.93), "24.93 s");
         assert_eq!(lap_time_text(59.999), "1:00.00");
         assert_eq!(lap_time_text(65.5), "1:05.50");
     }

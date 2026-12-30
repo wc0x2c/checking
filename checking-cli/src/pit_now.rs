@@ -45,13 +45,12 @@ impl PitNow {
         // Stints of equal length let the car use the most fuel per lap.
         let laps_per_stint = laps_after.div_ceil(stops);
 
-        let frame = &state.latest_frame;
-        let fuel_after_lap = frame.fuel_level - rate * (1.0 - state.lap_progress());
+        let fuel_after_lap = state.fuel_after_lap(rate);
         let fuel_at_stop = fuel_after_lap.max(0.0);
         let fuel_to_flag = |rate: f32| laps_after as f32 * rate + extra_liters;
         let need = if fuel_after_lap < 0.0 {
             StopNeed::OutOfReach
-        } else if fuel_after_lap < fuel_to_flag(rate) {
+        } else if state.needs_stop(rate, extra_liters) {
             StopNeed::Needed
         } else {
             StopNeed::NotNeeded
@@ -86,7 +85,7 @@ impl PitNow {
 /// If the car must stop to get to the flag at the reference rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopNeed {
-    /// The fuel in the car is sufficient to the flag, with the reserve.
+    /// The fuel in the car is sufficient to the flag.
     NotNeeded,
     Needed,
     /// The fuel in the car does not last to the end of the current lap.
@@ -95,10 +94,12 @@ pub enum StopNeed {
 
 #[cfg(test)]
 mod tests {
+    use checking_fuel::PlanStart;
     use proptest::prelude::*;
 
     use super::*;
     use crate::scenario::Scenario;
+    use crate::strategy::simulate_plan;
 
     /// With the reserve of 2.5 L and the rate of 2.5 L/lap, a full tank is sufficient for 20 laps.
     const CAPACITY: f32 = 52.5;
@@ -218,10 +219,10 @@ mod tests {
 
     #[test]
     fn need_follows_the_fuel_in_the_car() {
-        // The car uses 1.25 L to the end of lap 12. Then 10 laps need 25 L and the reserve.
+        // The car uses 1.25 L to the end of lap 12. Then 10 laps need 25 L.
         for (fuel_level, need) in [
-            (28.75, StopNeed::NotNeeded),
-            (28.5, StopNeed::Needed),
+            (26.25, StopNeed::NotNeeded),
+            (26.0, StopNeed::Needed),
             (1.25, StopNeed::Needed),
             (1.0, StopNeed::OutOfReach),
         ] {
@@ -305,6 +306,16 @@ mod tests {
                 prop_assert!(save_target < rate);
                 prop_assert!(stops_at(save_target) < stops);
             }
+
+            // The other views agree with the need.
+            let (last_stop, _) = state.calculate_pit_strategy(rate, capacity, reserve);
+            state.plan_start = PlanStart {
+                fuel_level: state.latest_frame.fuel_level,
+                lap_position: state.get_current_lap_fractional(),
+            };
+            let is_needed = plan.need != StopNeed::NotNeeded;
+            prop_assert_eq!(last_stop > 0, is_needed);
+            prop_assert_eq!(simulate_plan(&state, rate, capacity, reserve).num_stops > 0, is_needed);
 
             // Try each lap that the fuel in the car can get to.
             let laps_per_tank = ((capacity - reserve) / rate).floor() as i32;

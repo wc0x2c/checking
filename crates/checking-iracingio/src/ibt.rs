@@ -1,5 +1,6 @@
 //! Reads the `.ibt` telemetry files that iRacing records.
 
+use crate::session_info::decode_text;
 use anyhow::{Context, Result, ensure};
 use core::fmt;
 use core::marker::PhantomData;
@@ -404,21 +405,7 @@ impl SessionInfo {
             .take(header.session_info_bytes.min(MAX_SESSION_INFO_BYTES).into())
             .read_to_end(&mut text)
             .context("Cannot read the session info")?;
-        let text = text.split(|&byte| byte == 0).next().unwrap_or_default();
-
-        // Some files are in Windows-1252, which has printable characters at the bytes 0x80 to 0x9F.
-        // Unicode has control characters there.
-        Ok(Self(str::from_utf8(text).map_or_else(
-            |_| {
-                text.iter()
-                    .map(|&byte| match byte {
-                        0x80..=0x9F => char::REPLACEMENT_CHARACTER,
-                        _ => char::from(byte),
-                    })
-                    .collect()
-            },
-            str::to_owned,
-        )))
+        Ok(Self(decode_text(&text)))
     }
 
     /// Returns the value of a key in the section `WeekendInfo`, or `None` if it is missing or empty.
@@ -614,7 +601,7 @@ mod tests {
             ),
             (
                 b"WeekendInfo:\n TrackDisplayName: Aut\xF3dromo \x92\n",
-                "Aut\u{F3}dromo \u{FFFD}",
+                "Aut\u{F3}dromo \u{2019}",
             ),
             (
                 "WeekendInfo:\n TrackDisplayName: Aut\u{F3}dromo\n".as_bytes(),

@@ -468,6 +468,7 @@ impl OptionsPage {
                     window,
                     cx,
                 ))
+                .child(note("The overlay shows fewer cars if its window is too low for them."))
                 .child(div().h(px(1.0)).bg(Color::gray(60)))
                 .child(self.render_driver_list(DriverList::Buddy, config))
                 .child(note("You can also edit the lists in overlay_config.toml. Close the app first, because it writes the file."))

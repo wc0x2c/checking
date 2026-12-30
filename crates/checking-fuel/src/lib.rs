@@ -28,6 +28,10 @@ const LAP_TIME_SAMPLES: usize = 5;
 /// see the car cross the line.
 const LAP_START_MAX_PCT: f32 = 0.01;
 
+/// The largest distance from the line, as a fraction of the lap, of the first frame of a new lap. At
+/// a larger distance, the app missed a part of the lap.
+const MAX_LINE_DISTANCE_PCT: f32 = 0.05;
+
 /// A car that goes back by more than this fraction of the lap in one frame was moved by iRacing.
 const MAX_REVERSE_PCT: f32 = 0.01;
 
@@ -42,6 +46,9 @@ const NO_LAP_LIMIT: i32 = 32767;
 
 /// A session with more time than this has no time limit. iRacing reports 7 days for these.
 const NO_TIME_LIMIT_SECONDS: f64 = 48.0 * 3600.0;
+
+/// `irsdk_SessionState` value for a session after the start. The later values are the finish.
+const SESSION_STATE_RACING: i32 = 4;
 
 /// TrkLoc value for a car on the track surface.
 const TRK_LOC_ON_TRACK: i32 = 3;
@@ -287,8 +294,10 @@ pub fn simulate_race_strategy(
         pit_details.push((pit_lap, fuel_capacity));
         fuel = fuel_capacity;
 
-        // If the tank is too small for 1 lap, the race cannot be finished.
-        if fuel < fuel_per_lap {
+        // If the tank is too small for 1 lap, the race cannot be finished. A value that is not a
+        // number also stops here, because the car would never get to the finish.
+        let is_sufficient_for_a_lap = fuel >= fuel_per_lap;
+        if !is_sufficient_for_a_lap {
             return SimulationResult {
                 num_stops,
                 fuel_margin: 0.0,
@@ -316,25 +325,21 @@ fn laps_down_in_lap(frame: &TelemetryFrame) -> i32 {
     (leader.lap - frame.lap_current - i32::from(is_behind_on_track)).max(0)
 }
 
-/// Runs one strategy simulation for each fuel use per lap in
-/// `fuel_per_lap`. The results are in the same order as the input, which is
-/// LOW, AVG, PUSH and MAX.
-pub fn compute_all_simulations(
-    current_fuel: f32,
-    current_lap_fractional: f32,
-    total_laps: i32,
-    fuel_capacity: f32,
-    fuel_per_lap: [f32; 4],
-) -> [SimulationResult; 4] {
-    fuel_per_lap.map(|fuel_per_lap| {
-        simulate_race_strategy(
-            current_fuel,
-            current_lap_fractional,
-            total_laps,
-            fuel_per_lap,
-            fuel_capacity,
-        )
-    })
+/// The number of completed laps as a fraction. iRacing can report a distance of -1 for a car that is
+/// not on the track.
+fn lap_position(lap: i32, lap_dist_pct: f32) -> f32 {
+    (lap - 1) as f32 + lap_dist_pct.clamp(0.0, 1.0)
+}
+
+/// The fuel and the position at the start of the lap, or after the last change that is not driving:
+/// a refuel, a pit stop or a reset.
+///
+/// The fuel use is not even in a lap. A plan from this point does not change in each frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PlanStart {
+    pub fuel_level: f32,
+    /// The number of completed laps as a fraction.
+    pub lap_position: f32,
 }
 
 /// How much of the current lap the app saw.
@@ -370,6 +375,8 @@ pub struct AppState {
     pub stints: Vec<StintData>,
     pub current_stint: usize,
     pub last_fuel_level: f32,
+
+    pub plan_start: PlanStart,
 
     // Laps down. Updated only when the player lap changes.
     pub laps_down: i32,
@@ -415,6 +422,9 @@ pub struct AppState {
 
     // Times of the last green laps, in seconds.
     green_lap_times: VecDeque<f32>,
+
+    /// The session time at which the time limit ends. `None` if the session has no time limit.
+    time_limit_end: Option<f64>,
 }
 
 impl AppState {
@@ -441,6 +451,7 @@ impl AppState {
             }],
             current_stint: 0,
             last_fuel_level: 0.0,
+            plan_start: PlanStart::default(),
             laps_down: 0,
             last_session_num: -1, // Start with -1 to detect first session
             last_sub_session_id: 0,
@@ -459,6 +470,7 @@ impl AppState {
             lap_start_time: 0.0,
             is_refuel_counted: false,
             green_lap_times: VecDeque::with_capacity(LAP_TIME_SAMPLES),
+            time_limit_end: None,
         }
     }
 
@@ -585,6 +597,7 @@ impl AppState {
         }];
         self.current_stint = 0;
         self.last_fuel_level = 0.0;
+        self.plan_start = PlanStart::default();
         self.laps_down = 0;
         self.input_history.clear();
         self.pit_stop_tracker.clear();
@@ -600,6 +613,7 @@ impl AppState {
         self.lap_start_time = 0.0;
         self.is_refuel_counted = false;
         self.green_lap_times.clear();
+        self.time_limit_end = None;
         // last_session_num is not reset, so that the next session change can be found.
     }
 
@@ -617,6 +631,11 @@ impl AppState {
         }
 
         self.update_fuel_capacity(&frame);
+
+        if frame.session_time_remain > 0.0 {
+            self.time_limit_end = (frame.session_time_remain < NO_TIME_LIMIT_SECONDS)
+                .then_some(frame.session_time + frame.session_time_remain);
+        }
 
         // Update history
         self.speed_history.push_back(frame.speed);
@@ -662,8 +681,16 @@ impl AppState {
             self.lap_green_flags += 1;
         }
 
-        self.update_refuel(&frame);
-        self.update_lap(&frame);
+        let is_refuel = self.update_refuel(&frame);
+        let is_new_start = self.update_lap(&frame);
+        // iRacing reports no fuel when the player is not in the car.
+        let was_out_of_car = self.latest_frame.fuel_level <= 0.0;
+        if is_refuel || is_new_start || was_out_of_car || frame.on_pit_road != 0 {
+            self.plan_start = PlanStart {
+                fuel_level: frame.fuel_level,
+                lap_position: lap_position(self.current_lap, frame.lap_dist_pct),
+            };
+        }
 
         // Record the pit stops of all drivers.
         for driver in &frame.drivers {
@@ -738,7 +765,8 @@ impl AppState {
     }
 
     /// Finds pit activity and refuels. A refuel in the pits adds a little fuel in each frame.
-    fn update_refuel(&mut self, frame: &TelemetryFrame) {
+    /// Returns true when this frame has a refuel.
+    fn update_refuel(&mut self, frame: &TelemetryFrame) -> bool {
         let is_on_pit_road = frame.on_pit_road != 0;
         if !is_on_pit_road {
             self.is_refuel_counted = false;
@@ -750,7 +778,7 @@ impl AppState {
             && (fuel_added > MIN_FUEL_JUMP_LITERS || (is_on_pit_road && fuel_added > 0.0));
         self.last_fuel_level = frame.fuel_level;
         if !is_refuel {
-            return;
+            return false;
         }
 
         self.lap_has_pit_activity = true;
@@ -765,10 +793,12 @@ impl AppState {
                 yellow_flag_laps: 0,
             });
         }
+        true
     }
 
-    /// Records the lap that ended, and starts the next one.
-    fn update_lap(&mut self, frame: &TelemetryFrame) {
+    /// Records the lap that ended, and starts the next one. Returns true when a lap starts or when
+    /// iRacing moved the car.
+    fn update_lap(&mut self, frame: &TelemetryFrame) -> bool {
         let is_first_frame = self.lap_coverage == LapCoverage::NoFrame;
         if !is_first_frame && frame.lap_current == self.current_lap {
             let previous_pct = self.latest_frame.lap_dist_pct;
@@ -779,10 +809,13 @@ impl AppState {
             if was_moved || frame.fuel_level <= 0.0 {
                 self.lap_coverage = LapCoverage::Partial;
             }
-            return;
+            return was_moved;
         }
 
-        let crossed_line = !is_first_frame && frame.lap_current == self.current_lap + 1;
+        let is_near_line = frame.lap_dist_pct <= MAX_LINE_DISTANCE_PCT
+            || frame.lap_dist_pct >= 1.0 - MAX_LINE_DISTANCE_PCT;
+        let crossed_line =
+            !is_first_frame && is_near_line && frame.lap_current == self.current_lap + 1;
         if crossed_line && self.current_lap > 0 && self.lap_coverage == LapCoverage::Full {
             self.record_lap(frame);
         }
@@ -807,6 +840,7 @@ impl AppState {
         self.lap_green_flags = 0;
         self.lap_yellow_flags = 0;
         self.current_lap = frame.lap_current;
+        true
     }
 
     /// Records the current lap, which ends with this frame.
@@ -959,7 +993,7 @@ impl AppState {
     // started, so subtract 1 and add the progress. For example, lap 5 at 65% is 4 completed laps +
     // 0.65, which is 4.65.
     pub fn get_current_lap_fractional(&self) -> f32 {
-        (self.current_lap - 1) as f32 + self.lap_progress()
+        lap_position(self.current_lap, self.latest_frame.lap_dist_pct)
     }
 
     /// The fraction of the current lap that is complete. iRacing can report -1 for a car that is
@@ -1005,7 +1039,8 @@ impl AppState {
     }
 
     /// Returns the laps that the player car drives in the session. For lap races, this comes from
-    /// SessionLapsTotal. For timed races, it is an estimate.
+    /// SessionLapsTotal. For timed races, it is an estimate. A race that has both limits ends at the
+    /// first one.
     ///
     /// The race ends when the leader finishes, so a lapped car drives fewer laps than the leader.
     pub fn get_effective_total_laps(&self) -> i32 {
@@ -1017,14 +1052,27 @@ impl AppState {
         }
 
         let leader_laps = if has_lap_limit {
-            frame.session_laps_total
+            // Before the start, the clock is possibly not the clock of the race.
+            let laps_in_time = if frame.session_state >= SESSION_STATE_RACING {
+                self.leader_laps_from_time()
+            } else {
+                None
+            };
+            laps_in_time.map_or(frame.session_laps_total, |laps| {
+                laps.min(frame.session_laps_total)
+            })
         } else if (1..NO_LAP_LIMIT).contains(&frame.session_laps_remain_ex) {
             frame.leader_lap + frame.session_laps_remain_ex
         } else {
             self.leader_laps_from_time()
                 .unwrap_or(frame.leader_lap.max(10) + 20)
         };
-        (leader_laps - self.laps_down).clamp(0, NO_LAP_LIMIT)
+        let total_laps = (leader_laps - self.laps_down).clamp(0, NO_LAP_LIMIT);
+        if frame.session_flags & CHECKERED_FLAG != 0 {
+            total_laps.min(self.current_lap)
+        } else {
+            total_laps
+        }
     }
 
     /// Estimates the laps of the leader in a timed session. Returns `None` when the session has no
@@ -1032,9 +1080,17 @@ impl AppState {
     fn leader_laps_from_time(&self) -> Option<i32> {
         let frame = &self.latest_frame;
         let leader_lap = frame.leader_lap.max(self.current_lap);
-        let time_remain = frame.session_time_remain;
+        let time_remain = if frame.session_time_remain > 0.0 {
+            frame.session_time_remain
+        } else {
+            // iRacing can report a negative time for some frames in the middle of a race.
+            self.time_limit_end
+                .map_or(0.0, |end| end - frame.session_time)
+        };
         if time_remain <= 0.0 {
-            let is_time_over = frame.session_laps_total >= NO_LAP_LIMIT && frame.session_time > 0.0;
+            let has_time_limit =
+                self.time_limit_end.is_some() || frame.session_laps_total >= NO_LAP_LIMIT;
+            let is_time_over = has_time_limit && frame.session_time > 0.0;
             return is_time_over.then_some(leader_lap);
         }
         if time_remain >= NO_TIME_LIMIT_SECONDS {
@@ -1107,6 +1163,26 @@ impl AppState {
         (fuel_needed - self.latest_frame.fuel_level).max(0.0)
     }
 
+    /// Returns true when the car must stop after this lap to get to the finish.
+    ///
+    /// The reserve alone is not a reason for a stop, because the car can finish on it. A car on pit
+    /// road stops anyway, so there the reserve counts.
+    pub fn needs_stop(&self, fuel_per_lap: f32, extra_liters: f32) -> bool {
+        let laps_after = self.get_effective_total_laps() - self.current_lap;
+        let reserve = if self.latest_frame.on_pit_road != 0 {
+            extra_liters
+        } else {
+            0.0
+        };
+        laps_after > 0
+            && self.fuel_after_lap(fuel_per_lap) < laps_after as f32 * fuel_per_lap + reserve
+    }
+
+    /// The fuel at the end of the current lap. It is negative when the fuel does not last to there.
+    pub fn fuel_after_lap(&self, fuel_per_lap: f32) -> f32 {
+        self.latest_frame.fuel_level - fuel_per_lap * (1.0 - self.lap_progress())
+    }
+
     /// Calculates the last lap for a stop and the fuel to add there, on top of the fuel that is then
     /// in the tank. Returns (pit_lap, fuel_to_add). pit_lap=0 means that no stop is necessary, or
     /// that this is the last lap.
@@ -1116,18 +1192,13 @@ impl AppState {
         fuel_capacity: f32,
         extra_liters: f32,
     ) -> (i32, f32) {
-        if fuel_per_lap <= 0.0 {
+        if fuel_per_lap <= 0.0 || !self.needs_stop(fuel_per_lap, extra_liters) {
             return (0, 0.0);
         }
 
-        let fuel_after_lap =
-            self.latest_frame.fuel_level - fuel_per_lap * (1.0 - self.lap_progress());
-        let full_laps_after = (fuel_after_lap / fuel_per_lap).max(0.0) as i32;
         let laps_after = self.get_effective_total_laps() - self.current_lap;
-        if full_laps_after >= laps_after {
-            return (0, 0.0);
-        }
-
+        let fuel_after_lap = self.fuel_after_lap(fuel_per_lap);
+        let full_laps_after = ((fuel_after_lap / fuel_per_lap).max(0.0) as i32).min(laps_after - 1);
         let laps_after_stop = (laps_after - full_laps_after) as f32;
         let fuel_at_stop = (fuel_after_lap - full_laps_after as f32 * fuel_per_lap).max(0.0);
         let fuel_needed = (laps_after_stop * fuel_per_lap + extra_liters).min(fuel_capacity);
@@ -3414,6 +3485,13 @@ mod tests {
         assert!(!result.can_finish);
     }
 
+    #[test]
+    fn a_value_that_is_not_a_number_ends_the_simulation() {
+        for (rate, capacity) in [(2.0, f32::NAN), (f32::NAN, 60.0)] {
+            assert!(!simulate_race_strategy(1.0, 0.0, 10, rate, capacity).can_finish);
+        }
+    }
+
     /// The seconds for each lap that `Car` drives.
     const LAP_SECONDS: f64 = 90.0;
     const FRAMES_PER_LAP: usize = 100;
@@ -3581,6 +3659,61 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_gap_across_the_line_is_not_a_lap() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(4, 2.5);
+        car.send(|frame| {
+            frame.lap_dist_pct = 0.9;
+            frame.fuel_level -= 2.25;
+        });
+        car.send(|frame| {
+            frame.lap_current = 6;
+            frame.lap_dist_pct = 0.3;
+            frame.fuel_level -= 1.0;
+        });
+        car.finish_laps(2, 2.5);
+
+        let laps: Vec<i32> = car.state.lap_data.iter().map(|l| l.lap_number).collect();
+        assert_eq!(laps, [1, 2, 3, 4, 7]);
+    }
+
+    #[test]
+    fn the_plan_start_stays_during_a_lap_without_a_stop() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(2, 2.5);
+        let lap_start = PlanStart {
+            fuel_level: car.frame.fuel_level,
+            lap_position: 2.0,
+        };
+        assert_eq!(car.state.plan_start, lap_start);
+
+        car.send(|frame| {
+            frame.lap_dist_pct = 0.5;
+            frame.fuel_level -= 1.25;
+        });
+        assert_eq!(car.state.plan_start, lap_start);
+
+        car.refuel(10.0);
+        let after_stop = PlanStart {
+            fuel_level: car.frame.fuel_level,
+            lap_position: 2.5,
+        };
+        assert_eq!(car.state.plan_start, after_stop);
+
+        // A teammate drives, and then the player drives again.
+        car.send(|frame| frame.fuel_level = 0.0);
+        car.send(|frame| {
+            frame.lap_dist_pct = 0.75;
+            frame.fuel_level = 20.0;
+        });
+        let after_swap = PlanStart {
+            fuel_level: 20.0,
+            lap_position: 2.75,
+        };
+        assert_eq!(car.state.plan_start, after_swap);
+    }
+
+    #[test]
     fn a_reset_on_the_track_is_not_a_full_lap() {
         let mut car = Car::at_lap_1(40.0);
         car.finish_laps(4, 2.5);
@@ -3734,6 +3867,59 @@ mod tests {
     }
 
     #[test]
+    fn a_race_with_both_limits_ends_at_the_first_one() {
+        let race = |session_state, session_time_remain| TelemetryFrame {
+            session_state,
+            session_laps_total: 50,
+            session_laps_remain_ex: 41,
+            ..timed_race(10, session_time_remain)
+        };
+        // The lap time is 90 s, from 900 s for 10 laps. The leader is in the middle of lap 10.
+        for (session_state, session_time_remain, total_laps) in [
+            (4, 900.0, 20),
+            (4, 9000.0, 50),
+            (4, 604_800.0, 50),
+            // This race has no clock.
+            (4, 0.0, 50),
+            // Before the start, the clock is possibly not the clock of the race.
+            (3, 60.0, 50),
+        ] {
+            let car = Car::new(race(session_state, session_time_remain));
+            assert_eq!(
+                car.state.get_effective_total_laps(),
+                total_laps,
+                "state {session_state}, {session_time_remain} s"
+            );
+        }
+
+        let mut car = Car::new(race(4, 30.0));
+        car.send(|frame| {
+            frame.session_time += 30.0;
+            frame.session_time_remain = 0.0;
+        });
+        assert_eq!(car.state.get_effective_total_laps(), 10);
+
+        // The leader finished, and the player is on the last lap.
+        car.send(|frame| {
+            frame.leader_lap = 11;
+            frame.session_flags = CHECKERED_FLAG;
+        });
+        assert_eq!(car.state.get_effective_total_laps(), 10);
+    }
+
+    #[test]
+    fn a_short_negative_time_does_not_end_the_race() {
+        let mut car = Car::new(timed_race(10, 900.0));
+        let total_laps = car.state.get_effective_total_laps();
+        car.send(|frame| {
+            frame.session_time += 0.016;
+            frame.session_time_remain = -1.0;
+        });
+
+        assert_eq!(car.state.get_effective_total_laps(), total_laps);
+    }
+
+    #[test]
     fn a_lapped_car_drives_fewer_laps_in_a_timed_race() {
         let mut car = Car::new(timed_race(12, 0.0));
         car.send(|frame| frame.lap_current = 11);
@@ -3845,12 +4031,26 @@ mod tests {
     }
 
     #[test]
+    fn the_reserve_alone_is_not_a_reason_for_a_stop() {
+        // The car finishes with 0.25 L.
+        let mut state = race_50(40, 0.5, 21.25);
+        assert_eq!(state.calculate_pit_strategy(2.0, 60.0, 1.0), (0, 0.0));
+
+        // A car that stops for another reason takes the reserve.
+        state.latest_frame.on_pit_road = 1;
+        assert_eq!(state.calculate_pit_strategy(2.0, 60.0, 1.0), (49, 0.75));
+    }
+
+    #[test]
     fn a_stop_with_too_little_fuel_is_at_the_end_of_this_lap() {
         for lap in [1, 10] {
             let state = race_50(lap, 0.75, 0.25);
             let fuel = (50 - lap) as f32 * 2.0;
             assert_eq!(state.calculate_pit_strategy(2.0, 100.0, 0.0), (lap, fuel));
         }
+        // There is no stop after the last lap.
+        let last_lap = race_50(50, 0.75, 0.25);
+        assert_eq!(last_lap.calculate_pit_strategy(2.0, 100.0, 0.0), (0, 0.0));
     }
 
     #[test]

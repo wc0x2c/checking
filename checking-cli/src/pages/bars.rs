@@ -19,6 +19,8 @@ const CELL_GAP: f32 = 4.0;
 const ROW_HEADER_WIDTH: f32 = 56.0;
 const CAPTION_WIDTH: f32 = 130.0;
 const SLIDER_WIDTH: f32 = 240.0;
+/// If the space beside the grid is narrower than this, the settings go below the grid.
+const MIN_SETTINGS_WIDTH: f32 = 360.0;
 
 /// Push steps at which a cell gets its full color.
 const FULL_COLOR_STEPS: i32 = 5;
@@ -97,13 +99,14 @@ impl BarsPage {
     ) -> impl IntoElement {
         div()
             .flex()
+            .flex_wrap()
             .items_start()
             .gap(px(24.0))
             .child(self.render_grid(config))
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(MIN_SETTINGS_WIDTH))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
@@ -297,7 +300,7 @@ impl BarsPage {
                 .items_center()
                 .gap(px(12.0))
                 .child(
-                    div().w(px(CAPTION_WIDTH)).child(
+                    div().w(px(CAPTION_WIDTH)).flex_none().child(
                         Button::new(format!("arb-preset-{}", preset.name))
                             .label(preset.name)
                             .on_click(move |_, _, cx| {
@@ -312,7 +315,7 @@ impl BarsPage {
                     14.0,
                     WHITE,
                 ))
-                .child(text(preset.detail, 13.0, LIGHT_GRAY))
+                .child(text(preset.detail, 13.0, LIGHT_GRAY).flex_1().min_w_0())
         };
         ui::section(
             div()
@@ -363,15 +366,12 @@ fn value_row(caption: &str, value: impl Into<gpui::SharedString>) -> Div {
 }
 
 fn caption_row(caption: &str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(
-            div()
-                .w(px(CAPTION_WIDTH))
-                .child(text(caption.to_string(), 14.0, LIGHT_GRAY)),
-        )
+    div().flex().items_center().gap(px(12.0)).child(
+        div()
+            .w(px(CAPTION_WIDTH))
+            .flex_none()
+            .child(text(caption.to_string(), 14.0, LIGHT_GRAY)),
+    )
 }
 
 /// The steps with a sign, and zero without one.

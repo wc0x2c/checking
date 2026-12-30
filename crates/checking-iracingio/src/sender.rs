@@ -23,6 +23,9 @@ const POLL_PERIOD: Duration = Duration::from_millis(16);
 /// If iRacing writes no telemetry for this time, it closed without a change of the status. The
 /// iRacing SDK uses the same time.
 const IRACING_TIMEOUT: Duration = Duration::from_secs(30);
+/// If the receiver accepts no data for this time, the sender connects again. Without a limit, a
+/// second PC that sleeps would get old telemetry after it starts again.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// Time between two reads of a session info that is not readable.
 const SESSION_INFO_RETRY: Duration = Duration::from_secs(1);
 
@@ -128,12 +131,17 @@ async fn stream(client: &mut IrSdkClient<IracingMemory>, state: &Mutex<SenderSta
         let bytes = telemetry_frame(&row, &session, &mut pit_tracker)
             .to_bytes()
             .context("Cannot write the telemetry frame")?;
-        framed.send(Bytes::from(bytes)).await.with_context(|| {
-            format!(
-                "The connection to {target} closed. If a different PC already sends to it, stop \
-                 one of the senders"
-            )
-        })?;
+        timeout(SEND_TIMEOUT, framed.send(Bytes::from(bytes)))
+            .await
+            .with_context(|| {
+                format!("{target} does not accept data. Make sure that checking runs on that PC")
+            })?
+            .with_context(|| {
+                format!(
+                    "The connection to {target} closed. If a different PC already sends to it, \
+                     stop one of the senders"
+                )
+            })?;
 
         frames_since_report += 1;
         frames_sent += 1;

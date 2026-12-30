@@ -23,8 +23,8 @@ use crate::radar::{RadarTarget, analyze_radar, bar_bounds_px};
 use crate::relative::relative_gap;
 use crate::ui::paint::{Anchor, Painter, edges, pt, rect};
 use crate::ui::{
-    self, AVG_COLOR, CARD_BORDER_COLOR, Color, GRAY, LIGHT_GRAY, LOW_COLOR, MAX_COLOR,
-    OVERLAY_CARD_OPACITY, PANEL_BORDER_COLOR, PUSH_COLOR, WHITE, num, text,
+    self, AVG_COLOR, CARD_BORDER_COLOR, CAUTION_TEXT_COLOR, Color, GRAY, LIGHT_GRAY, LOW_COLOR,
+    MAX_COLOR, OVERLAY_CARD_OPACITY, PANEL_BORDER_COLOR, PUSH_COLOR, WHITE, num, text,
 };
 
 /// Height of the row with the values of the scale ends.
@@ -52,6 +52,22 @@ const RADAR_STRIP_WIDTH: f32 = 24.0;
 
 /// Height of the minimap in the relative overlay.
 const MINIMAP_HEIGHT: f32 = 20.0;
+
+/// Space below the minimap.
+const MINIMAP_GAP: f32 = 12.0;
+
+/// The outer margin, the border and the inner margin of the relative card.
+const RELATIVE_CARD_EDGE: f32 = 15.0;
+
+const RELATIVE_HEADING_HEIGHT: f32 = 24.0;
+
+/// Space below the heading of the relative overlay.
+const RELATIVE_HEADING_GAP: f32 = 8.0;
+
+const DRIVER_ROW_HEIGHT: f32 = 30.0;
+
+/// Space below each driver row.
+const DRIVER_ROW_GAP: f32 = 4.0;
 
 /// Size of the corner that resizes an unlocked overlay.
 const RESIZE_GRIP_SIZE: f32 = 14.0;
@@ -180,17 +196,22 @@ impl OverlayView {
 }
 
 impl Render for OverlayView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.read(cx);
         let config = &model.config;
         let locked = config.locked;
         let content = {
             let state = model.state.lock().unwrap();
-            render_content(self.kind, &state, config)
-        };
-        let content = match self.kind.size() {
-            OverlaySize::FitContent => fit_window_to(content),
-            OverlaySize::FromConfig => content,
+            if state.connected {
+                let height = f32::from(window.viewport_size().height);
+                let content = render_content(self.kind, &state, config, height);
+                match self.kind.size() {
+                    OverlaySize::FitContent => fit_window_to(content),
+                    OverlaySize::FromConfig => content,
+                }
+            } else {
+                render_no_data(self.kind)
+            }
         };
         let kind = self.kind;
         let close_model = self.model.clone();
@@ -336,7 +357,38 @@ fn resize_listeners(resize: GripResize, cx: &mut Context<OverlayView>) -> impl I
     .size_full()
 }
 
-fn render_content(kind: OverlayKind, state: &AppState, config: &OverlayConfig) -> AnyElement {
+/// The content of each overlay while no sender is connected. The last values are old, and the driver
+/// could take them for live ones.
+fn render_no_data(kind: OverlayKind) -> AnyElement {
+    div()
+        .size_full()
+        .p(px(1.0))
+        .child(
+            ui::frame(
+                ui::overlay_card_background(),
+                Some((2.0, PANEL_BORDER_COLOR)),
+                4.0,
+            )
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .whitespace_nowrap()
+            .child(text(kind.title(), 12.0, GRAY))
+            .child(text("No data", 14.0, CAUTION_TEXT_COLOR)),
+        )
+        .into_any_element()
+}
+
+/// `height` is the height of the window.
+fn render_content(
+    kind: OverlayKind,
+    state: &AppState,
+    config: &OverlayConfig,
+    height: f32,
+) -> AnyElement {
     let extra_liters = config.extra_liters;
     let total_laps = state.get_effective_total_laps();
     match kind {
@@ -372,7 +424,9 @@ fn render_content(kind: OverlayKind, state: &AppState, config: &OverlayConfig) -
             MAX_COLOR,
             extra_liters,
         ),
-        OverlayKind::Relative => render_relative(state, &config.relative).into_any_element(),
+        OverlayKind::Relative => {
+            render_relative(state, &config.relative, height).into_any_element()
+        }
         OverlayKind::Pedal => render_pedal(state, config.pedal.history_seconds).into_any_element(),
         OverlayKind::RadarLeft => render_radar(
             analyze_radar(state, config.radar.fallback_car_length_m).0,
@@ -394,6 +448,13 @@ fn laps_remaining_title(laps_down: i32) -> String {
     }
 }
 
+/// The laps to go and the total laps. A timed race on a short oval can have more than 1000 laps, and
+/// then the card has space for only one decimal.
+fn laps_remaining_value(remaining: f32, total_laps: i32) -> String {
+    let decimals = if total_laps >= 1000 { 1 } else { 2 };
+    format!("{remaining:.decimals$} / {total_laps}")
+}
+
 const LAP_PROGRESS_BAR_COLOR: Color = Color::rgb(100, 150, 255);
 
 fn render_laps_remaining(state: &AppState) -> impl IntoElement {
@@ -401,11 +462,11 @@ fn render_laps_remaining(state: &AppState) -> impl IntoElement {
     // The lap number is 0 before the race starts, so the lap position can be negative.
     let remaining = state.laps_to_go().min(total_laps as f32);
     let value = if state.frame_count > 0 {
-        format!("{remaining:.2} / {total_laps}")
+        laps_remaining_value(remaining, total_laps)
     } else {
         "-".to_string()
     };
-    let progress = state.latest_frame.lap_dist_pct;
+    let progress = state.lap_progress();
     div().p(px(1.0)).child(cards::render_metric_card(
         &laps_remaining_title(state.laps_down),
         value,
@@ -526,6 +587,21 @@ pub fn relative_window(player_position: usize, len: usize, num_positions: usize)
     (start.min(end), end)
 }
 
+/// The number of driver rows that fit in a relative overlay of this height, at least 1. Without this
+/// limit, the bottom of the window cuts off the cars behind the player.
+fn relative_rows_that_fit(height: f32, has_minimap: bool) -> usize {
+    let minimap = if has_minimap {
+        MINIMAP_HEIGHT + MINIMAP_GAP
+    } else {
+        0.0
+    };
+    let above_rows = RELATIVE_HEADING_HEIGHT + RELATIVE_HEADING_GAP + minimap;
+    let space = height - 2.0 * RELATIVE_CARD_EDGE - above_rows;
+    // The last row needs no gap below it.
+    let rows = (space + DRIVER_ROW_GAP) / (DRIVER_ROW_HEIGHT + DRIVER_ROW_GAP);
+    (rows as usize).max(1)
+}
+
 /// The drivers sorted by lap and then by lap distance, the leader first.
 fn sorted_by_track_position(drivers: &[DriverInfo]) -> Vec<&DriverInfo> {
     let mut sorted: Vec<_> = drivers.iter().collect();
@@ -537,24 +613,37 @@ fn sorted_by_track_position(drivers: &[DriverInfo]) -> Vec<&DriverInfo> {
     sorted
 }
 
-fn render_relative(state: &AppState, config: &RelativeOverlayConfig) -> impl IntoElement {
+fn render_relative(
+    state: &AppState,
+    config: &RelativeOverlayConfig,
+    height: f32,
+) -> impl IntoElement {
     let frame = &state.latest_frame;
     let player_idx = frame.player_car_idx;
     let has_player = frame.drivers.iter().any(|d| d.car_idx == player_idx);
-    let rows = relative_rows(state, config.num_positions);
+    let has_minimap = config.show_minimap && has_player;
+    let num_positions = config
+        .num_positions
+        .min(relative_rows_that_fit(height, has_minimap));
+    let rows = relative_rows(state, num_positions);
 
-    let minimap = (config.show_minimap && has_player).then(|| {
+    let minimap = has_minimap.then(|| {
         let positions: Vec<MinimapCar> =
             minimap_cars(&frame.drivers, player_idx, &config.minimap_mode);
-        div().h(px(MINIMAP_HEIGHT)).w_full().mb(px(12.0)).child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, cx| {
-                    paint_minimap(&mut Painter::new(window, cx), edges(bounds), &positions)
-                },
+        div()
+            .h(px(MINIMAP_HEIGHT))
+            .flex_none()
+            .w_full()
+            .mb(px(MINIMAP_GAP))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        paint_minimap(&mut Painter::new(window, cx), edges(bounds), &positions)
+                    },
+                )
+                .size_full(),
             )
-            .size_full(),
-        )
     });
 
     div().size_full().p(px(1.0)).child(
@@ -567,7 +656,13 @@ fn render_relative(state: &AppState, config: &RelativeOverlayConfig) -> impl Int
         .flex()
         .flex_col()
         .overflow_hidden()
-        .child(ui::heading("RELATIVE", 16.0, LIGHT_GRAY).mb(px(8.0)))
+        .child(
+            ui::heading("RELATIVE", 16.0, LIGHT_GRAY)
+                .h(px(RELATIVE_HEADING_HEIGHT))
+                .flex_none()
+                .line_height(px(RELATIVE_HEADING_HEIGHT))
+                .mb(px(RELATIVE_HEADING_GAP)),
+        )
         .children(minimap)
         .when(rows.is_empty(), |card| {
             card.child(text("Waiting for driver data", 12.0, GRAY))
@@ -783,11 +878,12 @@ fn render_driver_row(
         Some(highlight.border()),
         4.0,
     )
-    .mb(px(4.0))
+    .mb(px(DRIVER_ROW_GAP))
     .flex()
+    .flex_none()
     .items_center()
     .gap(px(4.0))
-    .h(px(30.0))
+    .h(px(DRIVER_ROW_HEIGHT))
     .child(cell(
         30.0,
         ui::heading(position_text(driver.position), 14.0, WHITE),
@@ -813,7 +909,8 @@ fn render_driver_row(
         45.0,
         text(driver.irating.to_string(), 12.0, Color::rgb(200, 200, 100)),
     ))
-    // A car on pit road has no laps since the last stop, so the two values use one column.
+    // `L` is the number of laps since the last stop, and `S` is the number of stops. A car on pit
+    // road has no laps since the last stop, so the two values use one column.
     .child(cell(
         28.0,
         if driver.on_pit_road == 1 {
@@ -828,7 +925,7 @@ fn render_driver_row(
         25.0,
         ui::heading(
             if pit_count > 0 {
-                format!("P{pit_count}")
+                format!("S{pit_count}")
             } else {
                 String::new()
             },
@@ -885,6 +982,9 @@ fn render_pedal(state: &AppState, history_seconds: f32) -> impl IntoElement {
         ),
     )
 }
+
+/// The time without samples after which the pedal graph starts a new line.
+const MAX_SAMPLE_GAP_SECONDS: f32 = 1.0;
 
 const THROTTLE_COLOR: Color = Color::rgb(100, 255, 100);
 const BRAKE_COLOR: Color = Color::rgb(255, 100, 100);
@@ -961,12 +1061,15 @@ fn paint_input_history(
             bottom - height * value,
         )
     };
-    let line = |select: fn(&(f32, f32, f32, f32)) -> f32| -> Vec<_> {
-        samples.iter().map(|s| to_point(s.0, select(s))).collect()
-    };
-    painter.polyline(&line(|s| s.1), 2.0, THROTTLE_COLOR);
-    painter.polyline(&line(|s| s.2), 2.0, BRAKE_COLOR);
-    painter.polyline(&line(|s| s.3), 2.0, CLUTCH_COLOR);
+    // A line across the time without a connection would show inputs that did not occur.
+    for run in samples.chunk_by(|older, newer| older.0 - newer.0 < MAX_SAMPLE_GAP_SECONDS) {
+        let line = |select: fn(&(f32, f32, f32, f32)) -> f32| -> Vec<_> {
+            run.iter().map(|s| to_point(s.0, select(s))).collect()
+        };
+        painter.polyline(&line(|s| s.1), 2.0, THROTTLE_COLOR);
+        painter.polyline(&line(|s| s.2), 2.0, BRAKE_COLOR);
+        painter.polyline(&line(|s| s.3), 2.0, CLUTCH_COLOR);
+    }
 
     let legend_y = top + 2.0;
     painter.text(
@@ -1224,6 +1327,24 @@ mod tests {
         assert_eq!(laps_remaining_title(0), "LAPS REMAINING");
         assert_eq!(laps_remaining_title(1), "LAPS REMAINING (1 LAP DOWN)");
         assert_eq!(laps_remaining_title(2), "LAPS REMAINING (2 LAPS DOWN)");
+    }
+
+    #[test]
+    fn laps_remaining_value_fits_the_card() {
+        assert_eq!(laps_remaining_value(95.7, 200), "95.70 / 200");
+        assert_eq!(laps_remaining_value(999.99, 999), "999.99 / 999");
+        assert_eq!(laps_remaining_value(1871.04, 2000), "1871.0 / 2000");
+    }
+
+    #[test]
+    fn the_default_relative_overlay_fits_its_rows() {
+        let config = OverlayConfig::default().relative;
+        assert_eq!(
+            relative_rows_that_fit(config.window.height, true),
+            config.num_positions
+        );
+        assert_eq!(relative_rows_that_fit(config.window.height, false), 8);
+        assert_eq!(relative_rows_that_fit(20.0, true), 1);
     }
 
     #[test]

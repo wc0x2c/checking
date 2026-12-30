@@ -9,7 +9,6 @@ mod irsdk;
 pub mod ride_height;
 #[cfg(windows)]
 mod sender;
-#[cfg_attr(not(windows), allow(dead_code))]
 mod session_info;
 #[cfg(windows)]
 mod shared_memory;

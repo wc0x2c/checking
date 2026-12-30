@@ -6,14 +6,32 @@ use serde::de::DeserializeOwned;
 
 const DRIVER_SECTION: &str = "DriverInfo";
 
-/// Fields whose text comes from the user.
-const NAME_FIELDS: [&str; 5] = [
-    "AbbrevName",
-    "DriverSetupName",
-    "Initials",
-    "TeamName",
-    "UserName",
+/// The text fields that [`SessionDriver`] reads. Their text can be empty or look like a number.
+const TEXT_FIELDS: [&str; 3] = ["CarNumber", "LicString", "UserName"];
+
+/// The characters of Windows-1252 for the bytes 0x80 to 0x9F.
+const WINDOWS_1252: [char; 32] = [
+    '€', '\u{FFFD}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{FFFD}', 'Ž',
+    '\u{FFFD}', '\u{FFFD}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{FFFD}',
+    'ž', 'Ÿ',
 ];
+
+/// Reads text up to the first zero byte. iRacing writes Windows-1252, or UTF-8 if its option
+/// `irsdkUTF8SessionStr` is on.
+pub fn decode_text(bytes: &[u8]) -> String {
+    let text = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+    str::from_utf8(text).map_or_else(
+        |_| {
+            text.iter()
+                .map(|&byte| match byte {
+                    0x80..=0x9F => WINDOWS_1252[usize::from(byte - 0x80)],
+                    _ => char::from(byte),
+                })
+                .collect()
+        },
+        str::to_owned,
+    )
+}
 
 #[derive(Debug, Deserialize)]
 struct DriverList {
@@ -58,8 +76,8 @@ impl SessionDriver {
 
 /// Parses only the `DriverInfo` section, so that a bad value in a different section does no harm.
 ///
-/// iRacing does not always quote the names correctly. If the section is not valid YAML, this
-/// function quotes the names and parses it again.
+/// iRacing writes text such as `[Legacy] Phoenix` and `Team #7` without quotes, and it does not
+/// escape the text that it quotes. Thus this function quotes each text value again.
 pub fn parse_driver_info<T: DeserializeOwned>(session_info: &str) -> Result<T> {
     let header = format!("{DRIVER_SECTION}:");
     let section = session_info
@@ -67,31 +85,29 @@ pub fn parse_driver_info<T: DeserializeOwned>(session_info: &str) -> Result<T> {
         .skip_while(|line| line.trim_end() != header)
         .enumerate()
         .take_while(|(index, line)| *index == 0 || line.is_empty() || line.starts_with(' '))
-        .map(|(_, line)| line)
-        .collect::<Vec<_>>();
-    serde_yaml::from_str(&section.join("\n")).or_else(|_| {
-        let quoted = section
-            .iter()
-            .map(|line| quote_name(line))
-            .collect::<Vec<_>>();
-        Ok(serde_yaml::from_str(&quoted.join("\n"))?)
-    })
+        .map(|(_, line)| quote_text(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(serde_yaml::from_str(&section)?)
 }
 
-/// Puts the text of a name field in quotes. Returns the other lines with no change.
-fn quote_name(line: &str) -> String {
+/// Puts the value of a line in quotes, unless it is a number or empty. Removes the control
+/// characters, because YAML does not permit them.
+fn quote_text(line: &str) -> String {
+    let line = line.replace(char::is_control, "");
     let Some((key, value)) = line.split_once(':') else {
-        return line.to_owned();
+        return line;
     };
-    if !NAME_FIELDS.contains(&key.trim_start_matches([' ', '-'])) {
-        return line.to_owned();
-    }
     let value = value.trim();
-    let name = value
+    let is_text_field = TEXT_FIELDS.contains(&key.trim_start_matches([' ', '-']));
+    if !is_text_field && (value.is_empty() || value.parse::<f64>().is_ok()) {
+        return line;
+    }
+    let text = value
         .strip_prefix('"')
-        .and_then(|name| name.strip_suffix('"'))
+        .and_then(|text| text.strip_suffix('"'))
         .unwrap_or(value);
-    let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
     format!("{key}: \"{escaped}\"")
 }
 
@@ -158,16 +174,39 @@ mod tests {
     }
 
     #[test]
-    fn names_that_are_not_valid_yaml_are_read() {
+    fn names_have_all_their_text() {
         for (yaml, expected) in [
             ("[TAG] Ann: Lee", "[TAG] Ann: Lee"),
             ("\"Ann \"Ace\" Lee\"", "Ann \"Ace\" Lee"),
             ("@ann", "@ann"),
             ("\"Ann\\q\"", "Ann\\q"),
             ("Ann O'Lee", "Ann O'Lee"),
+            ("Ann #7 Lee", "Ann #7 Lee"),
+            ("\"Ann\\nLee\"", "Ann\\nLee"),
+            ("Ann\u{7}Lee", "AnnLee"),
+            ("\"Ann", "\"Ann"),
+            ("1234", "1234"),
+            ("", ""),
         ] {
             let drivers = SessionDriver::list(&session_info(yaml)).unwrap();
             assert_eq!(drivers[0].user_name, expected);
+        }
+    }
+
+    #[test]
+    fn text_in_the_other_fields_does_not_hide_the_drivers() {
+        for line in [
+            "CarScreenName: [Legacy] Dallara IR05",
+            "HelmetDesignStr: ,1,2",
+            "DivisionName: @home",
+            "AbbrevName:  , N",
+        ] {
+            let yaml = session_info(&format!("Ann Lee\n   {line}"));
+            assert_eq!(
+                SessionDriver::list(&yaml).unwrap(),
+                SessionDriver::list(&session_info("Ann Lee")).unwrap(),
+                "{line}"
+            );
         }
     }
 

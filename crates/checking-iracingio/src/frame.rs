@@ -67,7 +67,7 @@ impl PitTracker {
         if is_in_pit {
             *last_pit_lap = lap;
         }
-        (lap - *last_pit_lap).max(0)
+        lap.saturating_sub(*last_pit_lap).max(0)
     }
 }
 
@@ -118,10 +118,10 @@ pub fn telemetry_frame(
         voltage: row.f32("Voltage").unwrap_or_default(),
 
         // Tires
-        tire_temps_surface: tires(row, "tempCL"),
-        tire_temps_inner: tires(row, "tempCL"),
+        tire_temps_surface: tires(row, "tempCM"),
+        tire_temps_inner: tires_by_side(row, "tempCR", "tempCL"),
         tire_temps_middle: tires(row, "tempCM"),
-        tire_temps_outer: tires(row, "tempCR"),
+        tire_temps_outer: tires_by_side(row, "tempCL", "tempCR"),
         tire_pressure: tires(row, "pressure"),
         tire_wear: tires(row, "wearM"),
 
@@ -168,9 +168,16 @@ fn leader_lap(row: &Row) -> i32 {
 
 /// Reads the variable of each tire, for example `LFpressure`, in the order LF, RF, LR, RR.
 fn tires(row: &Row, name: &str) -> Vec<f32> {
-    ["LF", "RF", "LR", "RR"]
+    tires_by_side(row, name, name)
+}
+
+/// The same as [`tires`], with a different variable for the left and the right tires. iRacing names
+/// the edges of a tire left and right, so the inner edge is `CR` on a left tire and `CL` on a right
+/// tire.
+fn tires_by_side(row: &Row, left: &str, right: &str) -> Vec<f32> {
+    [("LF", left), ("RF", right), ("LR", left), ("RR", right)]
         .iter()
-        .map(|tire| row.f32(&format!("{tire}{name}")).unwrap_or_default())
+        .map(|(tire, name)| row.f32(&format!("{tire}{name}")).unwrap_or_default())
         .collect()
 }
 
@@ -258,6 +265,12 @@ mod tests {
                 ("SessionFlags", Value::Bits(0x8000_0004)),
                 ("FuelLevel", Value::Floats(vec![17.5])),
                 ("FuelLevelPct", Value::Floats(vec![0.5])),
+                ("LFtempCL", Value::Floats(vec![71.0])),
+                ("LFtempCM", Value::Floats(vec![72.0])),
+                ("LFtempCR", Value::Floats(vec![73.0])),
+                ("RFtempCL", Value::Floats(vec![81.0])),
+                ("RFtempCM", Value::Floats(vec![82.0])),
+                ("RFtempCR", Value::Floats(vec![83.0])),
                 ("LFpressure", Value::Floats(vec![180.0])),
                 ("RRpressure", Value::Floats(vec![190.0])),
                 ("CarIdxPosition", Value::Ints(vec![2, 0, 1])),
@@ -305,6 +318,10 @@ mod tests {
                 fuel_capacity: 35.0,
                 track_length_meters: 2000.0,
                 sub_session_id: 12_345_678,
+                tire_temps_surface: vec![72.0, 82.0, 0.0, 0.0],
+                tire_temps_inner: vec![73.0, 81.0, 0.0, 0.0],
+                tire_temps_middle: vec![72.0, 82.0, 0.0, 0.0],
+                tire_temps_outer: vec![71.0, 83.0, 0.0, 0.0],
                 tire_pressure: vec![180.0, 0.0, 0.0, 190.0],
                 driver_count: 2,
                 drivers: vec![player, pace_car],
@@ -327,6 +344,9 @@ mod tests {
         assert_eq!(tracker.laps_since_pit(1, 20, false), 15);
         assert_eq!(tracker.laps_since_pit(1, 20, true), 0);
         assert_eq!(tracker.laps_since_pit(1, 22, false), 2);
+
+        assert_eq!(tracker.laps_since_pit(2, i32::MIN, false), 0);
+        assert_eq!(tracker.laps_since_pit(2, 5, false), i32::MAX);
 
         for session in [(0, 1), (7, 1)] {
             tracker.start_session(session);

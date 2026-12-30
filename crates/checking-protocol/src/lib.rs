@@ -80,7 +80,7 @@ pub struct DriverInfo {
     pub laps_since_pit: i32,     // Laps completed since last pit stop
     pub track_surface: i32,      // Track location (irsdk TrkLoc)
     pub is_pacing: i32,          // Always 0. The sender does not detect pacing.
-    pub is_pace_car: i32,        // Always 0. The sender does not detect the pace car.
+    pub is_pace_car: i32,        // 1 for the pace car, else 0
     pub car_class_relative_speed: i32, // Relative speed in class
 }
 

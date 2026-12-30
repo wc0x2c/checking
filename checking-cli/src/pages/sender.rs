@@ -11,7 +11,10 @@ const PANEL_BORDER: Color = Color::rgb(80, 80, 100);
 /// The icon, the text and the color of the status card.
 pub fn status_line(state: &SenderState) -> (&'static str, String, Color) {
     match &state.status {
-        SenderStatus::Disconnected => ("⭕", "Disconnected - Not running".into(), GRAY),
+        SenderStatus::Disconnected if cfg!(windows) => {
+            ("⭕", "Disconnected - Not running".into(), GRAY)
+        }
+        SenderStatus::Disconnected => ("⭕", "Not available on this system".into(), GRAY),
         SenderStatus::ConnectingToIRacing => ("🔄", "Connecting to iRacing...".into(), YELLOW),
         SenderStatus::WaitingForSession => ("⏳", "Waiting for iRacing session...".into(), YELLOW),
         SenderStatus::ConnectingToReceiver => (
@@ -61,6 +64,9 @@ fn render_details(state: &SenderState) -> Div {
     let gray = |s: &str| text(s.to_string(), 14.0, GRAY);
     let details = panel("Status Details");
     match &state.status {
+        SenderStatus::Disconnected if !cfg!(windows) => details.child(gray(
+            "iRacing runs only on Windows, so this app only receives telemetry here. Start checking on the iRacing PC to send it.",
+        )),
         SenderStatus::Disconnected => details.child(gray("The sender is not currently running.")).child(gray(
             "The application will automatically attempt to connect to iRacing when it's running.",
         )),
