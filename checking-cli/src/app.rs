@@ -201,6 +201,12 @@ fn differs(a: (f32, f32), b: (f32, f32)) -> bool {
     (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5
 }
 
+/// Tells if an overlay that is on has a window. Without data, a locked overlay has none, so that it
+/// does not cover the desktop. An unlocked one stays, so that the user can move it.
+fn has_window(locked: bool, connected: bool) -> bool {
+    connected || !locked
+}
+
 pub fn overlay_action(enabled: bool, open: bool) -> OverlayAction {
     match (enabled, open) {
         (true, false) => OverlayAction::Open,
@@ -223,6 +229,11 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
         )
     };
 
+    let has_window = {
+        let state = model.read(cx).state.lock().unwrap();
+        has_window(config.locked, state.connected)
+    };
+
     // A window that the user closed outside the app has no view any more.
     let mut closed_outside = Vec::new();
     overlays.retain(|(kind, handle)| {
@@ -238,7 +249,7 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
         let window_config = kind.window_config(&config);
         let index = overlays.iter().position(|(k, _)| *k == kind);
         match overlay_action(
-            window_config.enabled && !closed_outside.contains(&kind),
+            window_config.enabled && has_window && !closed_outside.contains(&kind),
             index.is_some(),
         ) {
             OverlayAction::Open if !opening.contains(&kind) => {
@@ -427,6 +438,14 @@ mod tests {
         assert_eq!(overlay_action(false, true), OverlayAction::Close);
         assert_eq!(overlay_action(true, true), OverlayAction::Keep);
         assert_eq!(overlay_action(false, false), OverlayAction::None);
+    }
+
+    #[test]
+    fn only_a_locked_overlay_without_data_has_no_window() {
+        assert!(!has_window(true, false));
+        assert!(has_window(true, true));
+        assert!(has_window(false, false));
+        assert!(has_window(false, true));
     }
 
     #[test]

@@ -311,7 +311,7 @@ impl OptionsPage {
             .on_click(move |_, _, cx| model.update(cx, |model, cx| model.set_locked(!locked, cx)));
         let lock_note = if locked {
             text(
-                "Locked. You cannot move or resize the overlays.",
+                "Locked. You cannot move or resize the overlays. They show only while the app gets data.",
                 12.0,
                 LOCKED_COLOR,
             )

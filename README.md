@@ -59,6 +59,7 @@ terminal, and its settings are in `~/.config/checking/overlay_config.toml`.
 
 ## Overlays
 Turn on each overlay on the Options page. Unlock the overlays there to move them.
+Locked overlays show only while the app gets data from iRacing.
 
 | Overlay | Contents |
 |---------|----------|

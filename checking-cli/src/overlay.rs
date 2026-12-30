@@ -357,7 +357,7 @@ fn resize_listeners(resize: GripResize, cx: &mut Context<OverlayView>) -> impl I
     .size_full()
 }
 
-/// The content of each overlay while no sender is connected. The last values are old, and the driver
+/// The content of each unlocked overlay while no sender is connected. The last values are old, and the driver
 /// could take them for live ones.
 fn render_no_data(kind: OverlayKind) -> AnyElement {
     div()
