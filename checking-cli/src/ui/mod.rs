@@ -5,6 +5,7 @@
 //! is monospace, and containers that can be empty get a fixed size. The geometry comes from the
 //! layout, and never from the data.
 
+pub mod lap_trace;
 pub mod paint;
 pub mod plot;
 

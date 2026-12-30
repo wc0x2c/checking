@@ -36,6 +36,9 @@ pub struct OverlayConfig {
     pub locked: bool,
     #[serde(default = "default_extra_liters")]
     pub extra_liters: f32,
+    /// The folder with the `.ibt` files. `None` is the default folder of iRacing.
+    #[serde(default)]
+    pub telemetry_folder: Option<PathBuf>,
     #[serde(skip)]
     pub fuel_tank_pct: Option<f32>,
 }
@@ -221,6 +224,7 @@ impl Default for OverlayConfig {
             arb: ArbConfig::default(),
             locked: true, // The windows cannot move until you unlock them.
             extra_liters: default_extra_liters(),
+            telemetry_folder: None,
             fuel_tank_pct: None,
         }
     }
@@ -320,11 +324,25 @@ height = 120.0
         // The new settings get their default values, and the parse does not fail.
         assert_eq!(cfg.weight_jacker, WeightJackerConfig::default());
         assert_eq!(cfg.arb, ArbConfig::default());
+        assert_eq!(cfg.telemetry_folder, None);
         assert_eq!(cfg.radar.range_m, default_radar_range_m());
         assert_eq!(
             cfg.radar.fallback_car_length_m,
             default_radar_fallback_car_length_m()
         );
+    }
+
+    #[test]
+    fn telemetry_folder_round_trips() {
+        for folder in [None, Some(PathBuf::from(r"D:\iRacing\telemetry"))] {
+            let cfg = OverlayConfig {
+                telemetry_folder: folder.clone(),
+                ..OverlayConfig::default()
+            };
+            let text = toml::to_string_pretty(&cfg).expect("serialize");
+            let parsed: OverlayConfig = toml::from_str(&text).expect("deserialize");
+            assert_eq!(parsed.telemetry_folder, folder);
+        }
     }
 
     #[test]

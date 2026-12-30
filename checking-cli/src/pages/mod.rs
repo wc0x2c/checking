@@ -7,11 +7,12 @@ mod fuel;
 mod options;
 mod relative;
 mod sender;
+mod telemetry;
 
 use checking_fuel::{AppState, SimulationResult};
 use gpui::{
-    Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use gpui_component::tab::{Tab, TabBar};
 
@@ -22,6 +23,7 @@ use crate::ui::{self, CARD_LINE_HEIGHT, Color, GREEN, LIGHT_GRAY, YELLOW, num, t
 pub enum Page {
     Fuel,
     Bars,
+    Telemetry,
     Debug,
     Sender,
     Options,
@@ -30,9 +32,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Fuel,
         Self::Bars,
+        Self::Telemetry,
         Self::Debug,
         Self::Sender,
         Self::Options,
@@ -47,6 +50,7 @@ impl Page {
         match self {
             Self::Fuel => "Fuel".into(),
             Self::Bars => "Bars".into(),
+            Self::Telemetry => "Telemetry".into(),
             Self::Debug => "Debug".into(),
             Self::Sender => "Sender".into(),
             Self::Options => "Options".into(),
@@ -98,6 +102,7 @@ pub struct MainView {
     model: Entity<AppModel>,
     page: Page,
     bars: bars::BarsPage,
+    telemetry: Entity<telemetry::TelemetryPage>,
     options: options::OptionsPage,
     simulation_cache: Option<(SimulationKey, Option<[SimulationResult; 4]>)>,
 }
@@ -106,11 +111,13 @@ impl MainView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         let bars = bars::BarsPage::new(model.clone(), cx);
+        let telemetry = cx.new(|_| telemetry::TelemetryPage::new(model.clone()));
         let options = options::OptionsPage::new(model.clone(), window, cx);
         Self {
             model,
             page: Page::Fuel,
             bars,
+            telemetry,
             options,
             simulation_cache: None,
         }
@@ -195,6 +202,7 @@ impl Render for MainView {
                     .into_any_element()
                 }
                 Page::Bars => self.bars.render(config.arb, window, cx).into_any_element(),
+                Page::Telemetry => self.telemetry.clone().into_any_element(),
                 Page::Debug => debug::render(&state).into_any_element(),
                 Page::Sender => {
                     let sender = model.read(cx).sender_state.lock().unwrap().clone();
@@ -215,6 +223,10 @@ impl Render for MainView {
             .children(Page::ALL.map(|p| Tab::new().label(p.label(tab_bar_errors))))
             .on_click(cx.listener(|this, index: &usize, _, cx| {
                 this.page = Page::ALL[*index];
+                if this.page == Page::Telemetry {
+                    this.telemetry
+                        .update(cx, |telemetry, cx| telemetry.open(cx));
+                }
                 cx.notify();
             }));
 

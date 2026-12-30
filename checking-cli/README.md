@@ -15,6 +15,8 @@ windows are transparent, and the game shows through the overlay cards.
 - Shows a fuel table for each lap, with a color for each strategy.
 - Shows a grid of the anti-roll bar settings, with the balance and the roll
   stiffness of each setting.
+- Reads the `.ibt` files that iRacing records, and shows where the ride height is
+  0 mm or less on each lap.
 - Shows a warning when you are one or more laps behind the leader.
 
 ## Build
