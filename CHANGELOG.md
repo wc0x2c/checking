@@ -19,4 +19,5 @@ First public release.
 - Bars page with the balance of each anti-roll bar setting of the Dallara IR18.
 - Telemetry page with the ride heights from `.ibt` recordings.
 - Weight jacker buttons that move the weight jacker many steps.
+- Helmet icon for the Windows program.
 - Telemetry over TCP, so that the app can run on a second computer.

@@ -54,6 +54,19 @@ gpui-shaders:
 build:
     cargo build --release
 
+# Make the Windows icon again after a change of the SVG. This needs rsvg-convert and ImageMagick.
+icon:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=target/icon
+    mkdir -p "$out"
+    pngs=()
+    for size in 16 20 24 32 40 48 64 256; do
+        rsvg-convert -w $size -h $size checking-cli/icon/checking.svg -o "$out/$size.png"
+        pngs+=("$out/$size.png")
+    done
+    magick "${pngs[@]}" checking-cli/icon/checking.ico
+
 test *args: build
     cargo nextest run --release {{args}}
 

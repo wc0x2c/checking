@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <clipPath id="shell"><path d="M14 132C14 66 64 20 128 20C182 20 220 54 229 104L246 180C250 206 234 224 208 226L86 232C42 232 14 184 14 132Z"/></clipPath>
+  </defs>
+  <g clip-path="url(#shell)">
+    <rect width="256" height="256" fill="#DC2830"/>
+    <path d="M0 172C60 200 150 200 256 186V256H0Z" fill="#AB1820"/>
+  </g>
+  <path d="M226 86H134C110 86 96 100 96 121C96 144 112 157 136 158L236 161C243 161 246 157 245 151L235 94C234 88 232 86 226 86Z" fill="#3A4A61"/>
+  <path d="M138 101H206L194 119H130C119 119 121 101 138 101Z" fill="#A9BCD3"/>
+</svg>

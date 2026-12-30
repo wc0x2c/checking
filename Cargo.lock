@@ -900,6 +900,7 @@ dependencies = [
  "checking-protocol",
  "deku",
  "dirs 5.0.1",
+ "embed-resource",
  "env_logger",
  "futures",
  "gpui",

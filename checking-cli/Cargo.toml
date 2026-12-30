@@ -11,7 +11,7 @@ repository.workspace = true
 rust-version = "1.101"
 keywords.workspace = true
 categories = ["games", "gui"]
-include = ["src/**", "LICENSE-*"]
+include = ["build.rs", "icon/**", "src/**", "LICENSE-*"]
 
 [[bin]]
 name = "checking"
@@ -41,6 +41,9 @@ windows = { version = "0.52", features = [
     "Win32_Media_Multimedia",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
 
 [dev-dependencies]
 deku = { workspace = true }
