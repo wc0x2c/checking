@@ -36,13 +36,25 @@ Turn on each overlay on the Options page. Unlock the overlays there to move them
 On Windows, the app can also make one wheel button press move the weight jacker
 many steps. Set the buttons on the Options page.
 
+## Setup pages
+The main window has two pages that help with the car setup. They are made for
+the Dallara IR18 on ovals.
+
+| Page | Contents |
+|------|----------|
+| Bars | Grid of all the front and rear anti-roll bar settings, from very loose to heavy push. Save the setting where your car feels neutral, and the grid shows the others relative to it. |
+| Telemetry | Ride height of each corner over a lap, with the speed and the weight jacker. A table shows how many times each corner went to 0 mm or less on each lap. |
+
+The Telemetry page reads the `.ibt` files in `Documents\iRacing\telemetry`. To
+record one, push Alt+L in the car. When you leave the car, click Refresh.
+
 ## Crates
 You can use the libraries to read iRacing telemetry in your own tool.
 
 | Crate | Contents |
 |-------|----------|
 | [`checking-protocol`](https://crates.io/crates/checking-protocol) | Wire format of the telemetry frames that the sender sends to the GUI |
-| [`checking-iracingio`](https://crates.io/crates/checking-iracingio) | Read iRacing telemetry from shared memory and send it over TCP |
+| [`checking-iracingio`](https://crates.io/crates/checking-iracingio) | Read iRacing telemetry from shared memory and send it over TCP. Read `.ibt` recordings. |
 | [`checking-fuel`](https://crates.io/crates/checking-fuel) | Fuel strategy calculations |
 
 ## Development
