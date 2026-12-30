@@ -27,6 +27,18 @@ deku = "0.20"
 strip = true
 lto = true
 
+# `just deploy` uses this profile for test builds on Windows. Link time optimization processes all
+# the dependencies again after each change, so it is off.
+[profile.deploy]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 256
+incremental = true
+
+[profile.deploy.package."*"]
+opt-level = 3
+
 # Release(dist) binaries are setup for maximum runtime speed, at the cost of CI time
 [profile.dist]
 inherits = "release"

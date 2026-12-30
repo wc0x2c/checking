@@ -1,5 +1,5 @@
 # Run `just cross-image` one time before the first build.
-windows: gpui-shaders
+windows profile="release": gpui-shaders
     # cargo clean
     # This recipe uses the custom image and not the stock image that Cross.toml
     # names. Cargo caches host build scripts in ./target. A build script that
@@ -8,9 +8,12 @@ windows: gpui-shaders
     # `ring` fails with "GLIBC_2.28 not found".
     GPUI_SHADERS_DIR={{shaders_dir}} \
     CROSS_TARGET_X86_64_PC_WINDOWS_GNU_IMAGE=checking-cross-win-ai:latest \
-        cross build --release --target x86_64-pc-windows-gnu --bins
-deploy: windows
-    cp target/x86_64-pc-windows-gnu/release/checking.exe /mnt/spacefolder_void/
+        cross build --profile {{profile}} --target x86_64-pc-windows-gnu --bins
+
+# Copy a test build to the share. `name` is the file name there, because Windows locks a program that
+# runs.
+deploy name="checking.exe": (windows "deploy")
+    cp target/x86_64-pc-windows-gnu/deploy/checking.exe "/mnt/spacefolder_void/{{name}}"
 
 # Build the custom cross image (Arch mingw with Windows 10 headers) one time.
 cross-image:
