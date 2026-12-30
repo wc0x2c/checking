@@ -111,7 +111,7 @@ impl MainView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         let bars = bars::BarsPage::new(model.clone(), cx);
-        let telemetry = cx.new(|_| telemetry::TelemetryPage::new(model.clone()));
+        let telemetry = cx.new(|cx| telemetry::TelemetryPage::new(model.clone(), window, cx));
         let options = options::OptionsPage::new(model.clone(), window, cx);
         Self {
             model,
@@ -221,11 +221,11 @@ impl Render for MainView {
         let tab_bar = TabBar::new("pages")
             .selected_index(selected)
             .children(Page::ALL.map(|p| Tab::new().label(p.label(tab_bar_errors))))
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
                 this.page = Page::ALL[*index];
                 if this.page == Page::Telemetry {
                     this.telemetry
-                        .update(cx, |telemetry, cx| telemetry.open(cx));
+                        .update(cx, |telemetry, cx| telemetry.open(window, cx));
                 }
                 cx.notify();
             }));

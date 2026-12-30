@@ -1,4 +1,5 @@
-//! A chart of one lap: the ride height of each corner, the dips, and the speed on the same x axis.
+//! A chart of one lap: the ride height of each corner, the dips, the speed and the weight jacker, on
+//! the same x axis.
 //!
 //! `LapChart` finds a point by its exact x value and puts one mark on each lap. A lap trace has
 //! thousands of points at uneven x values, so it has its own chart.
@@ -63,6 +64,9 @@ pub fn by_corner<T>(corners: Corners<T>) -> [T; 4] {
 }
 
 const KMH_PER_MPS: f32 = 3.6;
+/// The weight jacker range of the Dallara IR18. The axis always shows it, so that the user can compare
+/// laps.
+const WEIGHT_JACKER_LIMITS: [f64; 2] = [-20.0, 20.0];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TracePoint {
@@ -70,6 +74,9 @@ struct TracePoint {
     x: f64,
     height_mm: [f64; 4],
     speed_kmh: f64,
+    front_bar: f64,
+    rear_bar: f64,
+    weight_jacker: f64,
 }
 
 /// The samples of one lap, prepared for the chart.
@@ -80,6 +87,7 @@ pub struct LapTrace {
     dips: [Vec<IndexRange<usize>>; 4],
     height_range: Range,
     speed_range: Range,
+    weight_jacker_range: Range,
 }
 
 impl LapTrace {
@@ -92,12 +100,17 @@ impl LapTrace {
                 x: lap_percent(sample.lap_fraction, index, samples.len()),
                 height_mm: by_corner(sample.ride_height_mm).map(f64::from),
                 speed_kmh: f64::from(sample.speed_mps * KMH_PER_MPS),
+                front_bar: sample.front_bar.into(),
+                rear_bar: sample.rear_bar.into(),
+                weight_jacker: sample.weight_jacker.into(),
             })
             .collect();
         // The 0 mm line is always on the chart, also when the car stays far above it.
         let heights = points.iter().flat_map(|p| p.height_mm).chain([0.0]);
         let height_range = axis_range(heights, 0.05)?;
         let speed_range = axis_range(points.iter().map(|p| p.speed_kmh), 0.1)?;
+        let weight_jacker = points.iter().map(|p| p.weight_jacker);
+        let weight_jacker_range = axis_range(weight_jacker.chain(WEIGHT_JACKER_LIMITS), 0.1)?;
         let dips = std::array::from_fn(|corner| {
             dip_segments(
                 samples
@@ -110,6 +123,7 @@ impl LapTrace {
             dips,
             height_range,
             speed_range,
+            weight_jacker_range,
         })
     }
 
@@ -172,7 +186,8 @@ const PANEL_GAP: f32 = 12.0;
 /// Height of the row that shows the dips of one corner.
 const LANE_HEIGHT: f32 = 13.0;
 const LANES_HEIGHT: f32 = LANE_HEIGHT * CORNERS.len() as f32;
-const SPEED_HEIGHT: f32 = 70.0;
+const SPEED_HEIGHT: f32 = 60.0;
+const WEIGHT_JACKER_HEIGHT: f32 = 50.0;
 /// A dip of 2 samples is narrower than one pixel, so each mark has a minimum width.
 const MIN_DIP_WIDTH: f32 = 3.0;
 const DIP_DOT_RADIUS: f32 = 3.0;
@@ -190,9 +205,9 @@ pub struct LapTraceChart {
 }
 
 impl LapTraceChart {
-    /// The chart as an element of `height` px. It fills the width of its parent.
-    pub fn render(self, height: f32) -> Div {
-        div().w_full().h(px(height)).child(self)
+    /// The chart as an element that fills the free space of a flex column.
+    pub fn render(self) -> Div {
+        div().w_full().flex_1().min_h_0().child(self)
     }
 
     fn paint_lines(
@@ -232,6 +247,12 @@ impl LapTraceChart {
         paint_line(CORNERS.len(), &layout.speed, LIGHT_GRAY, |point, _| {
             point.speed_kmh
         });
+        paint_line(
+            CORNERS.len() + 1,
+            &layout.weight_jacker,
+            LIGHT_GRAY,
+            |point, _| point.weight_jacker,
+        );
     }
 
     /// Paints a red dot on the line at the lowest point of each dip, and a red mark in the row of
@@ -292,7 +313,8 @@ impl Plot for LapTraceChart {
         let origin = bounds.origin;
         let height_area = layout.height.area + origin;
         layout.height.paint_axes(origin, 6, false, window, cx);
-        layout.speed.paint_axes(origin, 5, true, window, cx);
+        layout.speed.paint_axes(origin, 4, false, window, cx);
+        layout.weight_jacker.paint_axes(origin, 3, true, window, cx);
 
         let mut painter = Painter::new(window, cx);
         if let Some(zero) = layout.height.y.tick(&f64::from(DIP_HEIGHT_MM)) {
@@ -319,7 +341,11 @@ impl Plot for LapTraceChart {
 
         let mut painter = Painter::new(window, cx);
         self.paint_dips(&layout, origin, &mut painter);
-        for (panel, label) in [(&layout.height, "mm"), (&layout.speed, "km/h")] {
+        for (panel, label) in [
+            (&layout.height, "mm"),
+            (&layout.speed, "km/h"),
+            (&layout.weight_jacker, "Weight jacker"),
+        ] {
             painter.text(
                 panel.area.origin + origin + pt(6.0, 0.0),
                 Anchor::LeftTop,
@@ -355,6 +381,11 @@ impl Plot for LapTraceChart {
             .filter_map(|&height| layout.height.position(hovered.x, height))
             .collect();
         dots.extend(layout.speed.position(hovered.x, hovered.speed_kmh));
+        dots.extend(
+            layout
+                .weight_jacker
+                .position(hovered.x, hovered.weight_jacker),
+        );
         let cross_line = point(
             layout.plots().left() + px(layout.height.x.tick(&hovered.x)?),
             layout.plots().top(),
@@ -380,7 +411,7 @@ impl Plot for LapTraceChart {
             .zip(hovered.height_mm)
             .filter(|(_, height)| !height.is_nan())
             .map(|(corner, _)| corner.color)
-            .chain([LIGHT_GRAY]);
+            .chain([LIGHT_GRAY; 2]);
         let tooltip = Tooltip::new(cursor, bounds.size)
             .gap(px(TOOLTIP_GAP))
             .cross_line(
@@ -404,6 +435,16 @@ impl Plot for LapTraceChart {
                 LIGHT_GRAY,
                 "Speed",
                 format!("{:.0} km/h", hovered.speed_kmh),
+            )
+            .row(
+                LIGHT_GRAY,
+                "Weight jacker",
+                format!("{:.0}", hovered.weight_jacker),
+            )
+            .row(
+                LIGHT_GRAY,
+                "FARB/RARB",
+                format!("{:.0}/{:.0}", hovered.front_bar, hovered.rear_bar),
             );
         Some(tooltip.into_any_element())
     }
@@ -512,14 +553,19 @@ struct Layout {
     /// One row for each corner that shows where it dips.
     lanes: Bounds<Pixels>,
     speed: Panel,
+    weight_jacker: Panel,
 }
 
 impl Layout {
     /// Returns `None` when the chart is smaller than its fixed parts.
     fn new(trace: &LapTrace, chart_size: Size<Pixels>) -> Option<Self> {
         let width = f32::from(chart_size.width) - MARGIN_LEFT - MARGIN_RIGHT;
-        let fixed_height =
-            MARGIN_TOP + LANES_HEIGHT + SPEED_HEIGHT + 2.0 * PANEL_GAP + MARGIN_BOTTOM;
+        let fixed_height = MARGIN_TOP
+            + LANES_HEIGHT
+            + SPEED_HEIGHT
+            + WEIGHT_JACKER_HEIGHT
+            + 3.0 * PANEL_GAP
+            + MARGIN_BOTTOM;
         let height = f32::from(chart_size.height) - fixed_height;
         if width <= 0.0 || height <= 0.0 {
             return None;
@@ -528,16 +574,21 @@ impl Layout {
             |top: f32, height: f32| Bounds::new(pt(MARGIN_LEFT, top), size(px(width), px(height)));
         let lanes_top = MARGIN_TOP + height + PANEL_GAP;
         let speed_top = lanes_top + LANES_HEIGHT + PANEL_GAP;
+        let weight_jacker_top = speed_top + SPEED_HEIGHT + PANEL_GAP;
         Some(Self {
             height: Panel::new(area(MARGIN_TOP, height), trace.height_range),
             lanes: area(lanes_top, LANES_HEIGHT),
             speed: Panel::new(area(speed_top, SPEED_HEIGHT), trace.speed_range),
+            weight_jacker: Panel::new(
+                area(weight_jacker_top, WEIGHT_JACKER_HEIGHT),
+                trace.weight_jacker_range,
+            ),
         })
     }
 
-    /// The area from the top of the ride height to the bottom of the speed.
+    /// The area from the top of the ride height to the bottom of the weight jacker.
     fn plots(&self) -> Bounds<Pixels> {
-        self.height.area.union(&self.speed.area)
+        self.height.area.union(&self.weight_jacker.area)
     }
 
     /// The position on the lap in %, at `x` px from the left side of the chart.
@@ -565,6 +616,9 @@ mod tests {
         Sample {
             lap_fraction,
             speed_mps: 100.0,
+            front_bar: 6.0,
+            rear_bar: 4.0,
+            weight_jacker: -20.0,
             ride_height_mm: Corners {
                 left_front: left_front_mm,
                 right_front: 10.0,
@@ -611,6 +665,9 @@ mod tests {
                 x: 50.0,
                 height_mm: [-1.0, 10.0, 20.0, 30.0],
                 speed_kmh: 360.0,
+                front_bar: 6.0,
+                rear_bar: 4.0,
+                weight_jacker: -20.0,
             }
         );
         assert_eq!(trace.points.len(), 4);

@@ -13,10 +13,12 @@ use checking_iracingio::ride_height::{DIP_HEIGHT_MM, LapRideHeight};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, Div, Entity, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Task,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    ParentElement, Render, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, UniformList, UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use gpui_component::button::Button;
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 
 use crate::app::AppModel;
 use crate::config::OverlayConfig;
@@ -25,12 +27,11 @@ use crate::ui::lap_trace::{
 };
 use crate::ui::{self, Color, GRAY, HEADER_TEXT_COLOR, LIGHT_GRAY, WHITE, heading, num, text};
 
-const FILE_LIST_WIDTH: f32 = 520.0;
-/// Shows half of the fourth row, so that the user sees that the list scrolls.
-const FILE_LIST_HEIGHT: f32 = 84.0;
+const FILE_SELECT_WIDTH: f32 = 520.0;
 const ROW_HEIGHT: f32 = 24.0;
-const CHART_HEIGHT: f32 = 390.0;
-const LAP_LIST_HEIGHT: f32 = 192.0;
+/// The page fills the window. If the window is too low for this height, the page scrolls.
+const MIN_PAGE_HEIGHT: f32 = 660.0;
+const CHART_CARD_HEIGHT: f32 = 460.0;
 
 const CHART_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
 const CHART_STROKE_COLOR: Color = Color::rgb(60, 60, 70);
@@ -118,6 +119,24 @@ fn file_to_read(
         _ => Some(newest.clone()),
     }
 }
+
+/// A recording in the drop-down list.
+#[derive(Clone)]
+struct FileItem(PathBuf);
+
+impl SelectItem for FileItem {
+    type Value = PathBuf;
+
+    fn title(&self) -> SharedString {
+        file_label(&self.0).into()
+    }
+
+    fn value(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+type FileList = SearchableVec<FileItem>;
 
 fn file_label(path: &Path) -> String {
     path.file_stem()
@@ -277,42 +296,57 @@ pub struct TelemetryPage {
     model: Entity<AppModel>,
     files: Vec<RecordingFile>,
     selected_file: Option<PathBuf>,
+    file_select: Entity<SelectState<FileList>>,
     content: Content,
     lap_scroll: UniformListScrollHandle,
     /// The last read, or `None` before the tab opens for the first time. A new read replaces it,
     /// and gpui then drops the result of the old one.
     read_task: Option<Task<()>>,
+    _file_select_subscription: Subscription,
 }
 
 impl TelemetryPage {
-    pub fn new(model: Entity<AppModel>) -> Self {
+    pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let no_files = FileList::new(Vec::new());
+        let file_select =
+            cx.new(|cx| SelectState::new(no_files, None, window, cx).searchable(true));
+        let file_select_subscription = cx.subscribe(
+            &file_select,
+            |page, _, event: &SelectEvent<FileList>, cx| {
+                if let SelectEvent::Confirm(Some(path)) = event {
+                    page.read_file(path.clone(), cx);
+                }
+            },
+        );
         Self {
             model,
             files: Vec::new(),
             selected_file: None,
+            file_select,
             content: Content::Message("".into()),
             lap_scroll: UniformListScrollHandle::new(),
             read_task: None,
+            _file_select_subscription: file_select_subscription,
         }
     }
 
     /// Reads the newest recording when the tab opens for the first time.
-    pub fn open(&mut self, cx: &mut Context<Self>) {
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.read_task.is_none() {
-            self.refresh(cx);
+            self.refresh(window, cx);
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let configured = self.model.read(cx).config.telemetry_folder.clone();
         let folder = telemetry_folder(configured, dirs::document_dir());
         self.content = Content::Message("Reading the folder ...".into());
-        self.read_task = Some(cx.spawn(async move |page, cx| {
+        self.read_task = Some(cx.spawn_in(window, async move |page, cx| {
             let listed = cx
                 .background_spawn(async move { list_recordings(folder) })
                 .await;
             // The update fails only when the window is closed.
-            let _ = page.update(cx, |page, cx| page.show_files(listed, cx));
+            let _ = page.update_in(cx, |page, window, cx| page.show_files(listed, window, cx));
         }));
         cx.notify();
     }
@@ -320,12 +354,14 @@ impl TelemetryPage {
     fn show_files(
         &mut self,
         listed: Result<Vec<RecordingFile>, FolderProblem>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match listed {
             Ok(files) => {
                 let path = file_to_read(&self.files, &files, self.selected_file.as_deref());
                 self.files = files;
+                self.update_file_select(path.as_ref(), window, cx);
                 if let Some(path) = path {
                     self.read_file(path, cx);
                 }
@@ -333,11 +369,32 @@ impl TelemetryPage {
             Err(problem) => {
                 self.files.clear();
                 self.selected_file = None;
+                self.update_file_select(None, window, cx);
                 let message = problem.message(&OverlayConfig::config_path());
                 self.content = Content::Message(message.into());
             }
         }
         cx.notify();
+    }
+
+    fn update_file_select(
+        &self,
+        selected: Option<&PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<FileItem> = self
+            .files
+            .iter()
+            .map(|file| FileItem(file.path.clone()))
+            .collect();
+        self.file_select.update(cx, |select, cx| {
+            select.set_items(FileList::new(items), window, cx);
+            match selected {
+                Some(path) => select.set_selected_value(path, window, cx),
+                None => select.set_selected_index(None, window, cx),
+            }
+        });
     }
 
     fn read_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -378,47 +435,35 @@ impl TelemetryPage {
     }
 
     fn render_files(&self, cx: &mut Context<Self>) -> Div {
-        let list = uniform_list(
-            "recordings",
-            self.files.len(),
-            cx.processor(|page, rows: Range<usize>, _, cx| {
-                rows.map(|index| page.render_file_row(index, cx)).collect()
-            }),
-        )
-        .size_full();
         ui::section(
             div()
                 .flex()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .gap(px(16.0))
                 .child(
-                    div()
-                        .w(px(FILE_LIST_WIDTH))
-                        .h(px(FILE_LIST_HEIGHT))
-                        .child(list),
+                    div().w(px(FILE_SELECT_WIDTH)).flex_none().child(
+                        Select::new(&self.file_select)
+                            .placeholder("No recordings")
+                            .search_placeholder("Search for a track or a date"),
+                    ),
                 )
                 .child(self.render_recording_info())
                 .child(
                     Button::new("telemetry-refresh")
                         .label("Refresh")
-                        .on_click(cx.listener(|page, _, _, cx| page.refresh(cx))),
+                        .on_click(cx.listener(|page, _, window, cx| page.refresh(window, cx))),
                 ),
         )
     }
 
-    fn render_file_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
-        let path = self.files[index].path.clone();
-        let is_selected = self.selected_file.as_ref() == Some(&path);
-        selectable_row(("recording", index), is_selected)
-            .px(px(8.0))
-            .child(text(file_label(&path), 13.0, WHITE).truncate())
-            .on_click(cx.listener(move |page, _, _, cx| page.read_file(path.clone(), cx)))
-            .into_any_element()
-    }
-
     fn render_recording_info(&self) -> Div {
-        let info = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+        let info = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_baseline()
+            .gap(px(16.0));
         let Content::Loaded(loaded) = &self.content else {
             return info;
         };
@@ -450,16 +495,25 @@ impl TelemetryPage {
         .track_scroll(&self.lap_scroll)
         .size_full();
         div()
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(render_table_header())
-            .child(div().h(px(LAP_LIST_HEIGHT)).child(list))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(scroll_area(list, &self.lap_scroll)),
+            )
     }
 }
 
 impl Render for TelemetryPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = div()
+            .h_full()
+            .min_h(px(MIN_PAGE_HEIGHT))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -491,7 +545,7 @@ impl Render for TelemetryPage {
 fn render_message(message: SharedString) -> Div {
     ui::section(
         div()
-            .h(px(CHART_HEIGHT))
+            .h(px(CHART_CARD_HEIGHT))
             .flex()
             .items_center()
             .justify_center()
@@ -526,6 +580,9 @@ fn render_chart(lap: &LapRow, selected: &SelectedLap) -> Div {
         12.0,
     )
     .rounded(px(8.0))
+    .h(px(CHART_CARD_HEIGHT))
+    .flex()
+    .flex_col()
     .child(
         div()
             .flex()
@@ -555,8 +612,21 @@ fn render_chart(lap: &LapRow, selected: &SelectedLap) -> Div {
             id: "lap-trace".into(),
             trace: selected.trace.clone(),
         }
-        .render(CHART_HEIGHT),
+        .render(),
     )
+}
+
+/// A list with a scroll bar.
+///
+/// gpui sends a turn of the mouse wheel to each scroll area below the cursor. Stop it here, so that
+/// the page does not move with the list.
+fn scroll_area(list: UniformList, scroll: &UniformListScrollHandle) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .child(list)
+        .vertical_scrollbar(scroll)
+        .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
 fn selectable_row(id: impl Into<gpui::ElementId>, is_selected: bool) -> gpui::Stateful<Div> {
