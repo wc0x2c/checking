@@ -12,6 +12,8 @@ windows are transparent, and the game shows through the overlay cards.
 - Calculates fuel use for each lap with the LOW, AVG, PUSH and MAX strategies.
 - Shows a fuel use chart with a line for each strategy.
 - Shows a pit stop table with the pit lap and the fuel to add.
+- Shows a PIT NOW row in the stint timeline, with the plan if you stop at the end
+  of the current lap.
 - Shows a fuel table for each lap, with a color for each strategy.
 - Shows a grid of the anti-roll bar settings, with the balance and the roll
   stiffness of each setting.

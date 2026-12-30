@@ -1,35 +1,18 @@
-//! The cards that the Fuel tab and the overlays both show: the metric card, the fuel to add card and
-//! the LAPS LEFT card.
+//! The cards of the overlays: the metric card, the fuel to add card and the LAPS LEFT card.
 //!
-//! Each card has a fixed size. All its text lines come from the data, and the Fuel tab shows many
-//! cards in one row. If a card got its size from its text, the row would move in almost each
-//! frame.
+//! The text of a card does not change its size. Otherwise, the overlay window would resize in
+//! almost each frame.
 
 use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, div, px, relative};
 
-use crate::strategy::{StrategyAnalysis, StrategyOutcome};
+use crate::strategy::StrategyAnalysis;
 use crate::ui::{
-    self, AVG_COLOR, BLACK, CARD_BORDER_COLOR, CARD_LINE_HEIGHT, CAUTION_TEXT_COLOR, CardFill,
-    Color, GRAY, LOW_COLOR, MAX_COLOR, PUSH_COLOR, SUCCESS_TEXT_COLOR, WARNING_TEXT_COLOR, WHITE,
-    dash_or, fraction_of, num, text,
+    self, AVG_COLOR, BLACK, CARD_BORDER_COLOR, Color, GRAY, LOW_COLOR, MAX_COLOR, PUSH_COLOR,
+    SUCCESS_TEXT_COLOR, WARNING_TEXT_COLOR, WHITE, dash_or, fraction_of, num, text,
 };
 
-/// Font size for the large number on a LAPS LEFT card. The Fuel tab has many cards in one row. An
-/// overlay has only one card, so its number can be larger.
-pub const LAPS_LEFT_SIZE_TAB: f32 = 32.0;
-pub const LAPS_LEFT_SIZE_OVERLAY: f32 = 42.0;
-
-/// Width of a LAPS LEFT card. It holds [`LAPS_LEFT_DETAIL_CHARS`] monospace characters at
-/// [`LAPS_LEFT_DETAIL_SIZE`] without wrapping, with some extra space for font rounding.
-pub const LAPS_LEFT_CARD_WIDTH: f32 = 260.0;
-
-/// Font size for the pit line and the spare or short line. Monospace is wider than the proportional
-/// font and these lines do not wrap, so this is smaller than the body text.
-pub const LAPS_LEFT_DETAIL_SIZE: f32 = 11.0;
-
-/// Total inner height of a LAPS LEFT card: the title, the large value, the pit row and the spare or
-/// short row. The space for the last two rows is always kept.
-pub const LAPS_LEFT_CARD_HEIGHT: f32 = 108.0;
+/// Font size for the large number on a LAPS LEFT card.
+const LAPS_LEFT_SIZE: f32 = 42.0;
 
 /// Inner width of a metric card. Monospace digits are wider than proportional digits.
 pub const METRIC_CARD_WIDTH: f32 = 250.0;
@@ -44,19 +27,11 @@ pub const PROGRESS_BAR_ROW_HEIGHT: f32 = 24.0;
 /// which are the longest cells.
 const STRATEGY_GRID_COL_WIDTH: f32 = 42.0;
 
-/// Inner width of the fuel to add card. It is fixed, so that the card fits in the row of cards on
-/// the Fuel tab.
+/// Inner width of the fuel to add card.
 pub const FUEL_TO_ADD_CARD_WIDTH: f32 = 250.0;
 
 /// Horizontal inner margin of the fuel to add card.
 pub const FUEL_TO_ADD_CARD_MARGIN_X: f32 = 16.0;
-
-/// Number of characters in a LAPS LEFT detail line.
-///
-/// Each detail string is padded to this number of characters. In a monospace font, all strings then
-/// have the same pixel width. The value is the length of the longest line that the card can show
-/// with the largest possible values: `"Spare: +999.9L (+999.9L over reserve)"`.
-pub const LAPS_LEFT_DETAIL_CHARS: usize = 37;
 
 /// The name and color of each fuel rate, from the lowest fuel use to the highest.
 pub const CARD_RATES: [(&str, Color); 4] = [
@@ -65,103 +40,6 @@ pub const CARD_RATES: [(&str, Color); 4] = [
     ("PUSH", PUSH_COLOR),
     ("MAX", MAX_COLOR),
 ];
-
-/// Pads a detail line to [`LAPS_LEFT_DETAIL_CHARS`], so that all variants have the same width.
-/// Longer strings are not truncated, because that can hide an important value. A test fails
-/// instead.
-fn pad_detail(text: String) -> String {
-    format!("{text:<LAPS_LEFT_DETAIL_CHARS$}")
-}
-
-/// When to pit. If no stop is necessary but the fuel is still short, how much fuel to add. `None`
-/// means that this strategy has nothing to show. The caller still keeps the row.
-pub fn laps_left_pit_text(outcome: &StrategyOutcome) -> Option<String> {
-    match outcome.pit_lap {
-        Some(pit_lap) => Some(pad_detail(format!(
-            "Pit L{pit_lap} | +{:.1}L",
-            outcome.fuel_at_first_stop.unwrap_or(0.0),
-        ))),
-        None if outcome.fuel_to_add_now > 0.0 => Some(pad_detail(format!(
-            "Fuel Add: +{:.1}L",
-            outcome.fuel_to_add_now
-        ))),
-        None => None,
-    }
-}
-
-/// The surplus or shortfall line, and its color.
-///
-/// This is the margin on the fuel in the car, without a stop. When a reserve is set, the line shows
-/// both values, because "+4.7L spare" alone does not tell if the reserve is already subtracted.
-/// `margin_without_stopping` does not include the reserve.
-pub fn laps_left_margin_text(outcome: &StrategyOutcome, reserve: f32) -> (String, Color) {
-    if outcome.finishes_without_stopping {
-        let text = if reserve > 0.0 {
-            format!(
-                "Spare: +{:.1}L (+{:.1}L over reserve)",
-                outcome.margin_without_stopping + reserve,
-                outcome.margin_without_stopping,
-            )
-        } else {
-            format!("Spare: +{:.1}L", outcome.margin_without_stopping)
-        };
-        return (pad_detail(text), SUCCESS_TEXT_COLOR);
-    }
-
-    let short = outcome.margin_without_stopping.abs();
-    // A shortfall that is smaller than the reserve does not mean that the fuel runs out. The car
-    // gets to the flag and uses part of the reserve. A red "Short" would be a false alarm.
-    let (text, color) = if reserve > 0.0 && short <= reserve {
-        (
-            format!("Into reserve: {:.1}L left at flag", reserve - short),
-            CAUTION_TEXT_COLOR,
-        )
-    } else if reserve > 0.0 {
-        (
-            format!("Short: {short:.1}L ({:.1}L to dry)", short - reserve),
-            WARNING_TEXT_COLOR,
-        )
-    } else {
-        (format!("Short: {short:.1}L"), WARNING_TEXT_COLOR)
-    };
-    (pad_detail(text), color)
-}
-
-/// One LAPS LEFT card body for the Fuel tab: the number of laps for the fuel of this strategy, when
-/// to pit and if the car gets to the flag. The caller draws the frame around it.
-///
-/// The overlay uses [`render_laps_left_overlay_card`]. The overlay shows the fuel margin and no pit
-/// line, because in the car the driver wants to know if the fuel is sufficient.
-pub fn render_laps_left_card(
-    label: &str,
-    outcome: Option<&StrategyOutcome>,
-    color: Color,
-    pit_text_color: Color,
-    value_size: f32,
-    // The safety reserve from the config, so that the card can tell if its values include it.
-    reserve: f32,
-) -> Div {
-    let laps = outcome.map_or(0.0, |o| o.laps_on_current_fuel);
-    let pit_text = outcome.and_then(laps_left_pit_text);
-    let margin_text = outcome.map(|o| laps_left_margin_text(o, reserve));
-
-    div()
-        .flex()
-        .flex_col()
-        .w(px(LAPS_LEFT_CARD_WIDTH))
-        .h(px(LAPS_LEFT_CARD_HEIGHT))
-        .overflow_hidden()
-        .child(text(label.to_string(), 12.0, GRAY))
-        .child(num(format!("{laps:.1}"), value_size, color).font_weight(FontWeight::BOLD))
-        .child(ui::reserved_row(
-            CARD_LINE_HEIGHT,
-            pit_text.map(|t| num(t, LAPS_LEFT_DETAIL_SIZE, pit_text_color).whitespace_nowrap()),
-        ))
-        .child(ui::reserved_row(
-            CARD_LINE_HEIGHT,
-            margin_text.map(|(t, c)| num(t, LAPS_LEFT_DETAIL_SIZE, c).whitespace_nowrap()),
-        ))
-}
 
 /// The status line of a LAPS LEFT overlay card, and its color.
 pub fn laps_left_overlay_status(
@@ -194,15 +72,14 @@ pub fn render_laps_left_overlay_card(
     laps: f32,
     status: (String, Color),
     color: Color,
-    fill: CardFill,
 ) -> Div {
     let (status_text, status_color) = status;
-    ui::frame(fill.card_background(), Some((2.0, color)), 12.0)
+    ui::frame(ui::overlay_card_background(), Some((2.0, color)), 12.0)
         .flex()
         .flex_col()
         .child(text(label.to_string(), 12.0, GRAY).whitespace_nowrap())
         .child(
-            num(format!("{laps:>5.1}"), LAPS_LEFT_SIZE_OVERLAY, color)
+            num(format!("{laps:>5.1}"), LAPS_LEFT_SIZE, color)
                 .font_weight(FontWeight::BOLD)
                 .whitespace_nowrap(),
         )
@@ -230,7 +107,6 @@ pub struct CardRate {
 
 impl CardRate {
     /// Takes the values of the card from the strategy analysis, in the order LOW, AVG, PUSH, MAX.
-    /// The Fuel tab and the overlay both use this function, so that they show the same values.
     pub fn from_analysis(analysis: &StrategyAnalysis) -> [Self; 4] {
         CARD_RATES.map(|(name, _)| {
             analysis
@@ -270,7 +146,6 @@ pub fn render_fuel_to_add_card(
     fuel_level: f32,
     fuel_capacity: f32,
     rates: &[CardRate; 4],
-    fill: CardFill,
 ) -> Div {
     let current_color = fuel_to_add_color(pit_sv_fuel, rates);
     let fuel_level_pct = fraction_of(fuel_level, fuel_capacity);
@@ -375,43 +250,47 @@ pub fn render_fuel_to_add_card(
             )))
     });
 
-    ui::frame(fill.card_background(), Some((2.0, CARD_BORDER_COLOR)), 0.0)
-        .pt(px(16.0))
-        .pb(px(24.0))
-        .px(px(FUEL_TO_ADD_CARD_MARGIN_X))
-        .child(
-            div()
-                .w(px(FUEL_TO_ADD_CARD_WIDTH))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(num(
-                    format!("FUEL TO ADD ({fuel_capacity:.2} L)"),
-                    12.0,
-                    GRAY,
-                ))
-                .child(
-                    num(format!("{pit_sv_fuel:.2} L"), 32.0, current_color)
-                        .font_weight(FontWeight::BOLD),
-                )
-                .child(ui::progress_bar(
-                    fuel_level_pct,
-                    format!("{fuel_level:.1} L / {fuel_capacity:.1} L"),
-                    current_color,
-                    FUEL_BAR_HEIGHT,
-                ))
-                .child(add_bar)
-                .child(
-                    div()
-                        .mt(px(8.0))
-                        .p(px(4.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(header)
-                        .children(rows),
-                ),
-        )
+    ui::frame(
+        ui::overlay_card_background(),
+        Some((2.0, CARD_BORDER_COLOR)),
+        0.0,
+    )
+    .pt(px(16.0))
+    .pb(px(24.0))
+    .px(px(FUEL_TO_ADD_CARD_MARGIN_X))
+    .child(
+        div()
+            .w(px(FUEL_TO_ADD_CARD_WIDTH))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(num(
+                format!("FUEL TO ADD ({fuel_capacity:.2} L)"),
+                12.0,
+                GRAY,
+            ))
+            .child(
+                num(format!("{pit_sv_fuel:.2} L"), 32.0, current_color)
+                    .font_weight(FontWeight::BOLD),
+            )
+            .child(ui::progress_bar(
+                fuel_level_pct,
+                format!("{fuel_level:.1} L / {fuel_capacity:.1} L"),
+                current_color,
+                FUEL_BAR_HEIGHT,
+            ))
+            .child(add_bar)
+            .child(
+                div()
+                    .mt(px(8.0))
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(header)
+                    .children(rows),
+            ),
+    )
 }
 
 /// A metric card: a title, a large value and an optional progress bar `(fraction, text, color)`.
@@ -421,9 +300,13 @@ pub fn render_metric_card(
     value: String,
     color: Color,
     progress_bar: Option<(f32, String, Color)>,
-    fill: CardFill,
 ) -> impl IntoElement {
-    ui::frame(fill.card_background(), Some((2.0, CARD_BORDER_COLOR)), 16.0).child(
+    ui::frame(
+        ui::overlay_card_background(),
+        Some((2.0, CARD_BORDER_COLOR)),
+        16.0,
+    )
+    .child(
         div()
             .w(px(METRIC_CARD_WIDTH))
             .h(px(METRIC_CARD_HEIGHT))
@@ -447,91 +330,6 @@ use gpui::prelude::FluentBuilder as _;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn outcome(
-        pit_lap: Option<i32>,
-        fuel_to_add_now: f32,
-        finishes: bool,
-        margin: f32,
-    ) -> StrategyOutcome {
-        StrategyOutcome {
-            label: "AVG".to_string(),
-            fuel_per_lap: 2.5,
-            margin_without_stopping: margin,
-            finishes_without_stopping: finishes,
-            laps_on_current_fuel: 12.3,
-            fuel_to_add_now,
-            fuel_at_first_stop: pit_lap.map(|_| 34.5),
-            pit_lap,
-        }
-    }
-
-    /// The card width holds [`LAPS_LEFT_DETAIL_CHARS`] characters. Each detail line has exactly
-    /// that length, also with the largest values, so the card never changes size with its data.
-    #[test]
-    fn detail_lines_have_one_fixed_length() {
-        // Each shown value, with the reserve added, is at most 999.9 L.
-        let extremes = [
-            outcome(Some(999), 0.0, false, -999.4),
-            outcome(Some(1), 0.0, true, 999.4),
-            outcome(None, 999.9, false, -999.4),
-            outcome(None, 0.0, true, 999.4),
-            outcome(None, 0.0, false, -0.4),
-        ];
-        for o in &extremes {
-            if let Some(pit) = laps_left_pit_text(o) {
-                assert_eq!(pit.chars().count(), LAPS_LEFT_DETAIL_CHARS, "{pit:?}");
-            }
-            for reserve in [0.0, 0.5] {
-                let (margin, _) = laps_left_margin_text(o, reserve);
-                assert_eq!(margin.chars().count(), LAPS_LEFT_DETAIL_CHARS, "{margin:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn pit_text_is_empty_without_a_stop_or_a_splash() {
-        assert_eq!(laps_left_pit_text(&outcome(None, 0.0, true, 3.0)), None);
-        assert!(
-            laps_left_pit_text(&outcome(None, 2.0, false, -2.0))
-                .unwrap()
-                .starts_with("Fuel Add: +2.0L")
-        );
-        assert!(
-            laps_left_pit_text(&outcome(Some(18), 0.0, false, -4.0))
-                .unwrap()
-                .starts_with("Pit L18 | +34.5L")
-        );
-    }
-
-    #[test]
-    fn a_shortfall_inside_the_reserve_is_a_caution() {
-        let (text, color) = laps_left_margin_text(&outcome(None, 0.3, false, -0.3), 0.5);
-        assert!(
-            text.starts_with("Into reserve: 0.2L left at flag"),
-            "{text}"
-        );
-        assert_eq!(color, CAUTION_TEXT_COLOR);
-    }
-
-    #[test]
-    fn a_shortfall_past_the_reserve_is_a_warning() {
-        let (text, color) = laps_left_margin_text(&outcome(None, 2.0, false, -2.0), 0.5);
-        assert!(text.starts_with("Short: 2.0L (1.5L to dry)"), "{text}");
-        assert_eq!(color, WARNING_TEXT_COLOR);
-        let (text, _) = laps_left_margin_text(&outcome(None, 2.0, false, -2.0), 0.0);
-        assert!(text.starts_with("Short: 2.0L"), "{text}");
-    }
-
-    #[test]
-    fn a_spare_shows_the_gross_and_the_net_value() {
-        let (text, color) = laps_left_margin_text(&outcome(None, 0.0, true, 4.2), 0.5);
-        assert!(
-            text.starts_with("Spare: +4.7L (+4.2L over reserve)"),
-            "{text}"
-        );
-        assert_eq!(color, SUCCESS_TEXT_COLOR);
-    }
 
     #[test]
     fn overlay_status_covers_each_case() {
@@ -619,11 +417,9 @@ mod tests {
                     rate.fuel_to_add
                 );
                 if let Some(o) = analysis.outcomes.iter().find(|o| o.label == name) {
-                    assert_eq!(
-                        rate.fuel_to_add > 0.0,
-                        o.pit_lap.is_some(),
-                        "{scenario:?} {name}"
-                    );
+                    let (pit_lap, _) =
+                        state.calculate_pit_strategy(o.fuel_per_lap, CARD_CAP, CARD_MARGIN);
+                    assert_eq!(rate.fuel_to_add > 0.0, pit_lap > 0, "{scenario:?} {name}");
                 }
             }
         }

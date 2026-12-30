@@ -1,4 +1,4 @@
-//! The main window: the header, the connection status, the tab bar and the page of each tab.
+//! The main window: the connection status, the tab bar and the page of each tab.
 
 mod bars;
 mod debug;
@@ -136,10 +136,6 @@ impl MainView {
     }
 }
 
-fn render_header() -> impl IntoElement {
-    ui::heading("Checking", 38.0, Color::rgb(220, 30, 30)).pl(px(4.0))
-}
-
 fn render_connection_status(state: &AppState) -> impl IntoElement {
     let fill = if state.connected {
         Color::rgb(20, 60, 30)
@@ -237,7 +233,6 @@ impl Render for MainView {
             .flex_col()
             .gap(px(8.0))
             .text_size(px(14.0))
-            .child(render_header())
             .child(status)
             .child(tab_bar)
             .child(

@@ -23,12 +23,9 @@ use crate::radar::{RadarTarget, analyze_radar, bar_bounds_px};
 use crate::relative::relative_gap;
 use crate::ui::paint::{Anchor, Painter, edges, pt, rect};
 use crate::ui::{
-    self, AVG_COLOR, CARD_BORDER_COLOR, CardFill, Color, GRAY, LIGHT_GRAY, LOW_COLOR, MAX_COLOR,
-    PANEL_BORDER_COLOR, PUSH_COLOR, WHITE, num, text,
+    self, AVG_COLOR, CARD_BORDER_COLOR, Color, GRAY, LIGHT_GRAY, LOW_COLOR, MAX_COLOR,
+    OVERLAY_CARD_OPACITY, PANEL_BORDER_COLOR, PUSH_COLOR, WHITE, num, text,
 };
-
-/// All overlays use the translucent card fill, so that the game shows through them.
-const FILL: CardFill = CardFill::Translucent;
 
 /// Height of the row with the values of the scale ends.
 const LAP_FUEL_LABEL_ROW: f32 = 14.0;
@@ -393,7 +390,7 @@ fn render_content(kind: OverlayKind, state: &AppState, config: &OverlayConfig) -
 
 /// The text of the Laps Remaining value: remaining laps of the race, and the laps down if the car
 /// is lapped.
-pub fn laps_remaining_text(laps_remaining: f32, total_laps: i32, laps_down: i32) -> String {
+fn laps_remaining_text(laps_remaining: f32, total_laps: i32, laps_down: i32) -> String {
     if laps_down > 0 {
         format!("{laps_remaining:.2} / {total_laps} (-{laps_down})")
     } else {
@@ -416,7 +413,6 @@ fn render_laps_remaining(state: &AppState) -> impl IntoElement {
             format!("Lap {:.0}%", progress * 100.0),
             LAP_PROGRESS_BAR_COLOR,
         )),
-        FILL,
     ))
 }
 
@@ -439,7 +435,6 @@ fn render_fuel_to_add(
             state.latest_frame.fuel_level,
             fuel_capacity,
             &rates,
-            FILL,
         ))
         .child(render_lap_fuel_card(state))
 }
@@ -464,7 +459,6 @@ fn render_laps_left(
             laps,
             cards::laps_left_overlay_status(can_finish, fuel_margin, extra_liters),
             color,
-            FILL,
         ))
         .into_any_element()
 }
@@ -570,7 +564,7 @@ fn render_relative(state: &AppState, config: &RelativeOverlayConfig) -> impl Int
 
     div().size_full().p(px(1.0)).child(
         ui::frame(
-            FILL.card_background(),
+            ui::overlay_card_background(),
             Some((2.0, PANEL_BORDER_COLOR)),
             12.0,
         )
@@ -773,7 +767,7 @@ fn render_driver_row(
     let cell = |width: f32, content: gpui::Div| div().w(px(width)).flex_none().child(content);
 
     ui::frame(
-        FILL.apply(highlight.background()),
+        highlight.background().faded(OVERLAY_CARD_OPACITY),
         Some(highlight.border()),
         4.0,
     )
@@ -864,7 +858,7 @@ fn render_pedal(state: &AppState, history_seconds: f32) -> impl IntoElement {
         .collect();
     div().size_full().p(px(1.0)).child(
         ui::frame(
-            FILL.card_background(),
+            ui::overlay_card_background(),
             Some((2.0, PANEL_BORDER_COLOR)),
             12.0,
         )
@@ -997,7 +991,7 @@ fn render_radar(target: Option<RadarTarget>, config: &RadarOverlayConfig) -> Any
         .p(px(1.0))
         .child(
             ui::frame(
-                FILL.card_background(),
+                ui::overlay_card_background(),
                 Some((2.0, PANEL_BORDER_COLOR)),
                 12.0,
             )
@@ -1066,27 +1060,31 @@ fn strategy_color(strategy: Strategy) -> Color {
 /// dim, the oldest, to bright, the newest. Only the two ends of the scale show as text.
 fn render_lap_fuel_card(state: &AppState) -> impl IntoElement {
     let view = analyze_lap_fuel(&state.lap_snapshots, &strategy_lap_fuel(state));
-    ui::frame(FILL.card_background(), Some((2.0, CARD_BORDER_COLOR)), 0.0)
-        .px(px(FUEL_TO_ADD_CARD_MARGIN_X))
-        .py(px(LAP_FUEL_CARD_MARGIN_Y))
-        .child(
-            div()
-                .w(px(FUEL_TO_ADD_CARD_WIDTH))
-                .h(px(LAP_FUEL_SCALE_HEIGHT))
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, cx| {
-                            paint_lap_fuel_scale(
-                                &mut Painter::new(window, cx),
-                                edges(bounds),
-                                view.as_ref(),
-                            )
-                        },
-                    )
-                    .size_full(),
-                ),
-        )
+    ui::frame(
+        ui::overlay_card_background(),
+        Some((2.0, CARD_BORDER_COLOR)),
+        0.0,
+    )
+    .px(px(FUEL_TO_ADD_CARD_MARGIN_X))
+    .py(px(LAP_FUEL_CARD_MARGIN_Y))
+    .child(
+        div()
+            .w(px(FUEL_TO_ADD_CARD_WIDTH))
+            .h(px(LAP_FUEL_SCALE_HEIGHT))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        paint_lap_fuel_scale(
+                            &mut Painter::new(window, cx),
+                            edges(bounds),
+                            view.as_ref(),
+                        )
+                    },
+                )
+                .size_full(),
+            ),
+    )
 }
 
 fn paint_lap_fuel_scale(

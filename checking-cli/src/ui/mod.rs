@@ -90,27 +90,9 @@ pub const PIT_COLOR: Color = Color::rgb(255, 200, 50);
 /// through the card.
 pub const OVERLAY_CARD_OPACITY: f32 = 0.6;
 
-/// The background of a card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CardFill {
-    /// For the pages of the main window.
-    Opaque,
-    /// For the overlay windows.
-    Translucent,
-}
-
-impl CardFill {
-    /// The card background with the opacity of this fill.
-    pub fn apply(self, color: Color) -> Color {
-        match self {
-            CardFill::Opaque => color,
-            CardFill::Translucent => color.faded(OVERLAY_CARD_OPACITY),
-        }
-    }
-
-    pub fn card_background(self) -> Color {
-        self.apply(CARD_BACKGROUND_COLOR)
-    }
+/// The background of an overlay card, with the opacity of the overlays.
+pub fn overlay_card_background() -> Color {
+    CARD_BACKGROUND_COLOR.faded(OVERLAY_CARD_OPACITY)
 }
 
 /// Height of one text row in a card. It is larger than the 14 px body text, so an empty reserved row
@@ -271,13 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn opaque_card_fill_is_the_card_background() {
-        assert_eq!(CardFill::Opaque.card_background(), CARD_BACKGROUND_COLOR);
-    }
-
-    #[test]
-    fn translucent_card_fill_is_partly_clear() {
-        let alpha = CardFill::Translucent.card_background().alpha();
+    fn overlay_card_background_is_partly_clear() {
+        let alpha = overlay_card_background().alpha();
         assert!(alpha > 0 && alpha < u8::MAX, "alpha = {alpha}");
     }
 

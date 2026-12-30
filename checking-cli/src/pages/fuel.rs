@@ -1,8 +1,8 @@
-//! The Fuel page: the status cards, the strategy cards, the fuel use chart, the stint timeline and
+//! The Fuel page: the fuel use of each strategy, the fuel use chart, the stint timeline and
 //! the lap table.
 //!
-//! All fuel and pit values come from `strategy::analyze`. The overlays use the same function. Read
-//! the values from the analysis, and do not calculate them again here.
+//! The fuel and pit values come from `strategy::analyze`, which the overlays also use, and from
+//! `pit_now::PitNow`. Read the values from there, and do not calculate them again here.
 //!
 //! Each section keeps its space when it has no data. Thus, when telemetry arrives during a race, the
 //! text on the page changes but nothing moves.
@@ -10,30 +10,23 @@
 use checking_fuel::{AppState, SimulationResult};
 use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, canvas, div, px};
 
-use crate::cards::{self, CardRate, LAPS_LEFT_SIZE_TAB};
-use crate::overlay::laps_remaining_text;
+use crate::pit_now::{PitNow, StopNeed};
 use crate::strategy::StrategyOutcome;
 use crate::ui::paint::{Anchor, Painter, edges, pt, rect};
 use crate::ui::plot::{self, LapChart, Marker, Series};
 use crate::ui::{
-    self, AVG_COLOR, CAUTION_TEXT_COLOR, CardFill, Color, GRAY, HEADER_TEXT_COLOR, LOW_COLOR,
-    MAX_COLOR, PIT_COLOR, PUSH_COLOR, RED, WHITE, num, text,
+    self, AVG_COLOR, Color, GRAY, HEADER_TEXT_COLOR, LOW_COLOR, MAX_COLOR, PIT_COLOR, PUSH_COLOR,
+    RED, WHITE, num, text,
 };
-
-const FILL: CardFill = CardFill::Opaque;
 
 const WARNING_BACKGROUND_COLOR: Color = Color::rgb(80, 20, 20);
 const CHART_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
 const CHART_STROKE_COLOR: Color = Color::rgb(60, 60, 70);
 const WARNING_TEXT_LIGHT_COLOR: Color = Color::rgb(255, 200, 200);
-const PUSH_TEXT_COLOR: Color = Color::rgb(255, 150, 150);
-const LOW_TEXT_COLOR: Color = Color::rgb(150, 255, 150);
-const MAX_TEXT_COLOR: Color = Color::rgb(255, 100, 200);
 const CAUTION_TEXT_LIGHT_COLOR: Color = Color::rgb(255, 220, 120);
 const SUCCESS_BORDER_COLOR: Color = Color::rgb(100, 255, 120);
 const CAUTION_BORDER_COLOR: Color = Color::rgb(255, 200, 50);
-const FUEL_LEVEL_BAR_COLOR: Color = Color::rgb(100, 200, 100);
-const LAP_PROGRESS_BAR_COLOR: Color = Color::rgb(100, 150, 255);
+const PIT_NOW_COLOR: Color = Color::rgb(190, 130, 255);
 const PLOT_DARK_PUSH_COLOR: Color = Color::rgb(80, 25, 25);
 const PLOT_DARK_LOW_COLOR: Color = Color::rgb(30, 80, 35);
 
@@ -77,6 +70,36 @@ pub fn stops_text(can_finish: bool, stops: i32) -> String {
         (true, 1) => "1 STOP".to_string(),
         (true, n) => format!("{n} STOPS"),
     }
+}
+
+/// The instructions for a stop at the end of the current lap, on one line.
+///
+/// The fuel is rounded up and the rates are rounded down, so that a driver who follows the text
+/// does not run out of fuel.
+pub fn pit_now_text(plan: &PitNow) -> String {
+    let add = format!("add {:.1} L", (plan.fuel_to_add * 10.0).ceil() / 10.0);
+    match plan.need {
+        StopNeed::NotNeeded => return "PIT NOW: no stop needed".to_string(),
+        StopNeed::OutOfReach => {
+            return format!("PIT NOW: {add} | the fuel may not last to the end of this lap");
+        }
+        StopNeed::Needed => {}
+    }
+    let round_down = |rate: f32| (rate * 100.0).floor() / 100.0;
+    let mut parts = vec![
+        add,
+        format!("burn up to {:.2} L/lap", round_down(plan.burn_target)),
+    ];
+    if let Some(rate) = plan.save_target {
+        parts.push(format!(
+            "save to {:.2} L/lap for 1 less stop",
+            round_down(rate)
+        ));
+    }
+    if let Some(lap) = plan.wait_until_lap {
+        parts.push(format!("wait until L{lap} to save a stop"));
+    }
+    format!("PIT NOW: {}", parts.join(" | "))
 }
 
 /// The step between two lap ticks: approximately 8 ticks, with steps of 1, 2, 5, 10, 20, 25, 50
@@ -132,13 +155,6 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(render_status_cards(
-            state,
-            total_laps,
-            fuel_capacity,
-            &CardRate::from_analysis(&analysis),
-        ))
-        .child(render_strategy_cards(outcomes, extra_liters))
         .child(render_fuel_rates(&rates, total_laps))
         .child(ui::reserved_row(
             LAPS_DOWN_WARNING_HEIGHT,
@@ -155,6 +171,7 @@ pub fn render(
                     render_timeline_panel(
                         state,
                         &analysis,
+                        &rates,
                         outcomes,
                         sim_results,
                         fuel_capacity,
@@ -163,77 +180,6 @@ pub fn render(
                 ))
                 .child(render_lap_table(state, total_laps)),
         )
-}
-
-fn render_status_cards(
-    state: &AppState,
-    total_laps: i32,
-    fuel_capacity: f32,
-    rates: &[CardRate; 4],
-) -> Div {
-    let fuel_level = state.latest_frame.fuel_level;
-    let remaining = (total_laps as f32 - state.get_current_lap_fractional()).max(0.0);
-    let progress = state.latest_frame.lap_dist_pct;
-    div()
-        .flex()
-        .gap(px(8.0))
-        .items_start()
-        .child(cards::render_metric_card(
-            "FUEL LEVEL",
-            format!("{fuel_level:.2} L"),
-            WHITE,
-            Some((
-                ui::fraction_of(fuel_level, fuel_capacity),
-                format!("{fuel_level:.1}L / {fuel_capacity:.1}L"),
-                FUEL_LEVEL_BAR_COLOR,
-            )),
-            FILL,
-        ))
-        .child(cards::render_metric_card(
-            "LAPS REMAINING",
-            laps_remaining_text(remaining, total_laps, state.laps_down),
-            WHITE,
-            Some((
-                progress,
-                format!("Lap {:.0}%", progress * 100.0),
-                LAP_PROGRESS_BAR_COLOR,
-            )),
-            FILL,
-        ))
-        .child(cards::render_fuel_to_add_card(
-            state.latest_frame.pit_sv_fuel,
-            fuel_level,
-            fuel_capacity,
-            rates,
-            FILL,
-        ))
-}
-
-/// The four strategy cards. They have their own row, because with the status cards they are wider
-/// than the default window.
-fn render_strategy_cards(outcomes: [Option<&StrategyOutcome>; 4], extra_liters: f32) -> Div {
-    let [low, avg, push, max] = outcomes;
-    div().flex().gap(px(8.0)).children(
-        [
-            ("LAPS LEFT (AVG)", avg, AVG_COLOR, CAUTION_TEXT_COLOR),
-            ("LAPS LEFT (PUSH)", push, PUSH_COLOR, PUSH_TEXT_COLOR),
-            ("LAPS LEFT (LOW)", low, LOW_COLOR, LOW_TEXT_COLOR),
-            ("LAPS LEFT (MAX)", max, MAX_COLOR, MAX_TEXT_COLOR),
-        ]
-        .into_iter()
-        .map(|(label, outcome, color, pit_color)| {
-            ui::frame(FILL.card_background(), Some((2.0, color)), 16.0)
-                .rounded(px(8.0))
-                .child(cards::render_laps_left_card(
-                    label,
-                    outcome,
-                    color,
-                    pit_color,
-                    LAPS_LEFT_SIZE_TAB,
-                    extra_liters,
-                ))
-        }),
-    )
 }
 
 fn render_fuel_rates(rates: &crate::strategy::Rates, total_laps: i32) -> Div {
@@ -372,6 +318,7 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
 fn render_timeline_panel(
     state: &AppState,
     analysis: &crate::strategy::StrategyAnalysis,
+    rates: &crate::strategy::Rates,
     outcomes: [Option<&StrategyOutcome>; 4],
     sim_results: Option<&[SimulationResult; 4]>,
     fuel_capacity: f32,
@@ -395,7 +342,7 @@ fn render_timeline_panel(
     };
 
     // One row for each fuel rate, and the calculated budget row. All values come from the outcomes,
-    // so that the chart agrees with the cards above it.
+    // so that the chart agrees with the overlays.
     let mut rows: Vec<StintRow> = [
         ("LOW", LOW_COLOR),
         ("AVG", AVG_COLOR),
@@ -447,6 +394,23 @@ fn render_timeline_panel(
         });
     }
 
+    let pit_now = PitNow::new(state, rates, fuel_capacity, extra_liters);
+    if let Some(plan) = pit_now
+        .as_ref()
+        .filter(|plan| plan.need != StopNeed::NotNeeded)
+    {
+        rows.push(StintRow {
+            label: "PIT NOW".to_string(),
+            fuel_per_lap: plan.burn_target,
+            color: PIT_NOW_COLOR,
+            pit_laps: plan.pit_laps.clone(),
+            stops: plan.pit_laps.len() as i32,
+            can_finish: true,
+            window: None,
+            is_budget: false,
+        });
+    }
+
     Some(
         div()
             .flex()
@@ -473,7 +437,19 @@ fn render_timeline_panel(
                     )
                     .size_full(),
                 ),
-            ),
+            )
+            .child(ui::reserved_row(
+                PIT_NOW_TEXT_HEIGHT,
+                pit_now.map(|plan| {
+                    // The caution color shows that a later stop is better.
+                    let color = match (plan.need, plan.wait_until_lap) {
+                        (StopNeed::OutOfReach, _) => RED,
+                        (StopNeed::Needed, Some(_)) => CAUTION_TEXT_LIGHT_COLOR,
+                        (StopNeed::Needed, None) | (StopNeed::NotNeeded, _) => PIT_NOW_COLOR,
+                    };
+                    num(pit_now_text(&plan), PIT_NOW_TEXT_SIZE, color).whitespace_nowrap()
+                }),
+            )),
     )
 }
 
@@ -482,10 +458,16 @@ const TIMELINE_TRAILER_W: f32 = 86.0;
 const TIMELINE_ROW_H: f32 = 26.0;
 const TIMELINE_BAR_H: f32 = 16.0;
 const TIMELINE_AXIS_H: f32 = 18.0;
-/// Four rates (LOW, AVG, PUSH, MAX) and the budget row. The height uses this constant and not the
-/// number of rows, so that the chart does not grow by one row at a time when data arrives.
-const TIMELINE_MAX_ROWS: usize = 5;
+/// Four rates (LOW, AVG, PUSH, MAX), the budget row and the PIT NOW row. The height uses this
+/// constant and not the number of rows, so that the chart does not grow by one row at a time when
+/// data arrives.
+const TIMELINE_MAX_ROWS: usize = 6;
 const TIMELINE_HEIGHT: f32 = TIMELINE_MAX_ROWS as f32 * TIMELINE_ROW_H + TIMELINE_AXIS_H;
+
+/// The line of PIT NOW instructions below the timeline.
+const PIT_NOW_TEXT_HEIGHT: f32 = 22.0;
+/// The longest instructions fit in `TIMELINE_WIDTH` at this size.
+const PIT_NOW_TEXT_SIZE: f32 = 11.0;
 
 /// Stint timeline: the pit laps for each fuel strategy on a shared lap axis.
 ///
@@ -696,6 +678,71 @@ mod tests {
         assert_eq!(stops_text(true, 0), "NO STOP");
         assert_eq!(stops_text(true, 1), "1 STOP");
         assert_eq!(stops_text(true, 3), "3 STOPS");
+    }
+
+    fn pit_now(save_target: Option<f32>, wait_until_lap: Option<i32>) -> PitNow {
+        PitNow {
+            pit_laps: vec![12, 30],
+            need: StopNeed::Needed,
+            fuel_to_add: 34.42,
+            burn_target: 2.719,
+            save_target,
+            wait_until_lap,
+        }
+    }
+
+    #[test]
+    fn pit_now_text_shows_only_the_available_parts() {
+        assert_eq!(
+            pit_now_text(&pit_now(None, None)),
+            "PIT NOW: add 34.5 L | burn up to 2.71 L/lap"
+        );
+        assert_eq!(
+            pit_now_text(&pit_now(Some(2.419), None)),
+            "PIT NOW: add 34.5 L | burn up to 2.71 L/lap | save to 2.41 L/lap for 1 less stop"
+        );
+        assert_eq!(
+            pit_now_text(&pit_now(None, Some(17))),
+            "PIT NOW: add 34.5 L | burn up to 2.71 L/lap | wait until L17 to save a stop"
+        );
+        assert_eq!(
+            pit_now_text(&pit_now(Some(2.419), Some(17))),
+            "PIT NOW: add 34.5 L | burn up to 2.71 L/lap | save to 2.41 L/lap for 1 less stop \
+             | wait until L17 to save a stop"
+        );
+    }
+
+    #[test]
+    fn pit_now_text_follows_the_need() {
+        for (need, text) in [
+            (StopNeed::NotNeeded, "PIT NOW: no stop needed"),
+            (
+                StopNeed::OutOfReach,
+                "PIT NOW: add 34.5 L | the fuel may not last to the end of this lap",
+            ),
+        ] {
+            let plan = PitNow {
+                need,
+                ..pit_now(None, None)
+            };
+            assert_eq!(pit_now_text(&plan), text);
+        }
+    }
+
+    #[test]
+    fn longest_pit_now_text_fits_in_the_timeline() {
+        // A monospace character is approximately 0.6 times as wide as the font size.
+        const CHAR_WIDTH: f32 = 0.6 * PIT_NOW_TEXT_SIZE;
+        let plan = PitNow {
+            pit_laps: vec![100, 150],
+            need: StopNeed::Needed,
+            fuel_to_add: 104.5,
+            burn_target: 12.71,
+            save_target: Some(12.41),
+            wait_until_lap: Some(117),
+        };
+        let width = pit_now_text(&plan).chars().count() as f32 * CHAR_WIDTH;
+        assert!(width <= TIMELINE_WIDTH, "width = {width}");
     }
 
     #[test]

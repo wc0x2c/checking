@@ -212,9 +212,9 @@ pub fn simulate_race_strategy(
     fuel_per_lap: f32,
     fuel_capacity: f32,
 ) -> SimulationResult {
-    let laps_to_go = (total_laps as f32 - current_lap_fractional).max(0.0);
     let mut fuel = current_fuel;
-    let mut remaining_laps = laps_to_go;
+    let mut position = current_lap_fractional;
+    let mut remaining_laps = (total_laps as f32 - position).max(0.0);
     let mut num_stops = 0;
     let mut pit_details: Vec<(i32, f32)> = Vec::new();
 
@@ -232,21 +232,33 @@ pub fn simulate_race_strategy(
             };
         }
 
-        // A pit stop is necessary.
+        // A pit stop is necessary. The car can stop only at the end of a lap.
         num_stops += 1;
-        let pit_lap =
-            (current_lap_fractional + (laps_to_go - remaining_laps) + laps_on_current_fuel.floor())
-                .floor() as i32;
-        remaining_laps -= laps_on_current_fuel.floor();
+        // If the fuel does not last to the end of this lap, that is still the first possible stop.
+        position = (position + laps_on_current_fuel)
+            .floor()
+            .max(position.ceil());
+        remaining_laps = total_laps as f32 - position;
+        let pit_lap = position as i32;
 
         // Refuel for the remaining laps, with the tank capacity as the limit.
         let fuel_needed = remaining_laps * fuel_per_lap;
-        let fuel_added = fuel_needed.min(fuel_capacity);
-        pit_details.push((pit_lap, fuel_added));
-        fuel = fuel_added;
+        if fuel_needed <= fuel_capacity {
+            // Do not divide this fuel by the rate to test if the car can finish. The division can
+            // round to less than `remaining_laps`, and then the result has one stop too many.
+            pit_details.push((pit_lap, fuel_needed));
+            return SimulationResult {
+                num_stops,
+                fuel_margin: 0.0,
+                can_finish: true,
+                pit_details,
+            };
+        }
+        pit_details.push((pit_lap, fuel_capacity));
+        fuel = fuel_capacity;
 
         // If the tank is too small for 1 lap, the race cannot be finished.
-        if fuel < fuel_per_lap && remaining_laps > 0.0 {
+        if fuel < fuel_per_lap {
             return SimulationResult {
                 num_stops,
                 fuel_margin: 0.0,
@@ -3620,5 +3632,48 @@ mod tests {
 
         let d = wrapped_pct_delta(0.9999, 0.0001);
         assert!((d + 0.0002).abs() < 1e-6, "got {d}");
+    }
+
+    #[test]
+    fn a_fill_to_the_flag_is_the_last_stop() {
+        const CAPACITY: f32 = 60.0;
+        for rate in (200..350).map(|r| r as f32 / 100.0) {
+            for position in (0..400).map(|p| 11.0 + p as f32 / 400.0) {
+                let result = simulate_race_strategy(20.0, position, 80, rate, CAPACITY);
+                let (last, earlier) = result.pit_details.split_last().unwrap();
+                assert!(
+                    result.can_finish
+                        && last.1 > 0.0
+                        && earlier.iter().all(|(_, fill)| *fill == CAPACITY),
+                    "rate {rate}, position {position}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_stop_is_at_the_end_of_a_lap() {
+        // The fuel lasts to position 9.75, so the car stops at 9.0 and needs one lap of fuel.
+        let result = simulate_race_strategy(4.5, 7.5, 10, 2.0, 60.0);
+
+        assert_eq!(result.pit_details, [(9, 2.0)]);
+        assert_eq!(result.num_stops, 1);
+        assert!(result.can_finish);
+    }
+
+    #[test]
+    fn a_stop_is_not_behind_the_car() {
+        // The fuel does not last to the end of lap 35. From there, 22 laps fit in one tank.
+        let result = simulate_race_strategy(0.1, 34.9, 57, 2.5, 60.0);
+
+        assert_eq!(result.pit_details, [(35, 55.0)]);
+    }
+
+    #[test]
+    fn a_tank_for_less_than_one_lap_cannot_finish() {
+        let result = simulate_race_strategy(1.0, 0.0, 10, 2.0, 1.5);
+
+        assert_eq!(result.pit_details, [(0, 1.5)]);
+        assert!(!result.can_finish);
     }
 }

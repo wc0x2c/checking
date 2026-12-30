@@ -14,6 +14,7 @@ mod config;
 mod lap_fuel;
 mod overlay;
 mod pages;
+mod pit_now;
 mod radar;
 mod relative;
 /// Synthetic race data for the `strategy` unit tests.

@@ -12,7 +12,7 @@ use checking_fuel::AppState;
 
 /// Minimum fuel per lap rate that the code can divide by. It covers the `unknown estimate` and
 /// `zero rate` cases, so that the code does not need `> 0.0` checks in many locations.
-const MIN_RATE: f32 = 0.001;
+pub(crate) const MIN_RATE: f32 = 0.001;
 
 /// Largest fraction above the current rate to report as push room. Use it only when there is no
 /// measured PUSH rate for this driver.
@@ -34,21 +34,11 @@ pub struct StrategyOutcome {
     /// Name of the source rate: "LOW", "AVG", "PUSH", "MAX" or "custom".
     pub label: String,
     pub fuel_per_lap: f32,
-    /// Liters remaining (negative is short) if the car goes to the flag on the fuel in the car,
-    /// without a stop. The LAPS LEFT cards show this value.
-    pub margin_without_stopping: f32,
-    /// True if the fuel in the car is sufficient to the finish without a stop.
-    pub finishes_without_stopping: bool,
     /// Number of laps for this tank at this rate.
     pub laps_on_current_fuel: f32,
-    /// Liters to add now to get to the finish (0 if the fuel is sufficient). In a race with more
-    /// than one stop, this is the total that is still necessary, and it can be more than the tank
-    /// capacity. For the quantity at the next stop, use `fuel_at_first_stop`.
-    pub fuel_to_add_now: f32,
-    /// Liters to add at the first stop, with the tank capacity as the limit.
+    /// Liters to add at the first stop, with the tank capacity as the limit. `None` if no stop is
+    /// necessary.
     pub fuel_at_first_stop: Option<f32>,
-    /// Lap of the stop, or `None` if no stop is necessary.
-    pub pit_lap: Option<i32>,
 }
 
 /// The lap range for a stop, in which the car does not run out of fuel and does not need an extra
@@ -67,7 +57,7 @@ pub struct PitWindow {
 /// costs a stop".
 ///
 /// It tells what extra fuel the driver can use before a stop is added.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MaxSustainableRate {
     /// The highest fuel per lap that still finishes with the stop count of the reference rate.
     pub fuel_per_lap: f32,
@@ -126,8 +116,8 @@ impl Rates {
     }
 }
 
-/// Runs one rate through the same `checking-fuel` calls that the Fuel tab uses, so that the overlays
-/// and the tab always agree.
+/// Calculates the result of one rate. The Fuel tab and the overlays both use it, so they always
+/// agree.
 pub fn evaluate_rate(
     state: &AppState,
     label: &str,
@@ -136,22 +126,16 @@ pub fn evaluate_rate(
     extra_liters: f32,
 ) -> StrategyOutcome {
     let (pit_lap, pit_fill) = state.calculate_pit_strategy(fuel_per_lap, capacity, extra_liters);
-    let (finishes_without_stopping, margin_without_stopping) =
-        state.calculate_fuel_margin(fuel_per_lap, extra_liters);
 
     StrategyOutcome {
         label: label.to_string(),
         fuel_per_lap,
-        margin_without_stopping,
-        finishes_without_stopping,
         laps_on_current_fuel: state.laps_remaining(fuel_per_lap),
-        fuel_to_add_now: state.fuel_to_add(fuel_per_lap, extra_liters),
         // Use `calculate_pit_strategy` and not the simulation. Both use the tank capacity as the
         // limit, but only `calculate_pit_strategy` includes `extra_liters`. The driver sets this
         // number in the pit menu, so it must include the safety margin. The simulation refuels to
         // the exact remaining distance.
         fuel_at_first_stop: (pit_lap > 0).then_some(pit_fill),
-        pit_lap: (pit_lap > 0).then_some(pit_lap),
     }
 }
 
@@ -231,14 +215,7 @@ pub fn compute_max_sustainable(
     // bounds.
     let rate = max_rate_for_stops(state, stops, capacity, reference * 2.0)?;
 
-    // The fuel use that this driver can get. PUSH is the average of the green laps of the driver
-    // with the highest fuel use, so it is measured data. But it is a limit only when it is above
-    // the reference. A driver who saved fuel in all of the session can have PUSH at or below AVG. A
-    // clamp to PUSH would then report "no margin" because of a small sample, and not because of the
-    // fuel.
-    let drivable = push
-        .filter(|p| *p > reference)
-        .unwrap_or(reference * (1.0 + MAX_REPORTABLE_HEADROOM_FRAC));
+    let drivable = drivable_rate(reference, push);
 
     // Limit the reported value. Above the limit, the step edge is real but it is not a useful
     // target. It tells that the next stop is far away, not that the driver can hold this pace.
@@ -251,6 +228,16 @@ pub fn compute_max_sustainable(
         fuel_per_lap: rate,
         unconstrained,
     })
+}
+
+/// The highest fuel per lap that this driver can get.
+///
+/// PUSH is the average of the green laps with the highest fuel use, so it is measured data. But it
+/// is a limit only when it is above `reference`. A driver who saved fuel in all of the session can
+/// have PUSH at or below AVG, and that small sample does not show the real limit.
+pub(crate) fn drivable_rate(reference: f32, push: Option<f32>) -> f32 {
+    push.filter(|p| *p > reference)
+        .unwrap_or(reference * (1.0 + MAX_REPORTABLE_HEADROOM_FRAC))
 }
 
 /// The lap range for one stop.
@@ -408,10 +395,8 @@ mod tests {
         );
     }
 
-    /// `margin_without_stopping` is relative to a target that already includes the reserve. Thus a
-    /// car that uses part of the reserve reports a small negative margin and still gets to the
-    /// flag. The UI uses this to show the difference between "uses the reserve" and "runs out of
-    /// fuel". If the sign convention changes, the UI shows the opposite without a warning.
+    /// The LAPS LEFT overlays add the reserve to the margin to show the total spare fuel. That is
+    /// correct only if the margin does not include the reserve.
     #[test]
     fn margin_is_net_of_the_reserve() {
         let state = Scenario::MidRace.build();
@@ -419,17 +404,13 @@ mod tests {
             .reference()
             .unwrap();
 
-        let no_reserve = evaluate_rate(&state, "AVG", reference, CAP, 0.0);
-        let with_reserve = evaluate_rate(&state, "AVG", reference, CAP, MARGIN);
+        let (_, no_reserve) = state.calculate_fuel_margin(reference, 0.0);
+        let (_, with_reserve) = state.calculate_fuel_margin(reference, MARGIN);
 
         // A reserve decreases the reported margin by exactly the reserve.
         assert!(
-            (no_reserve.margin_without_stopping - with_reserve.margin_without_stopping - MARGIN)
-                .abs()
-                < 0.01,
-            "{} vs {}",
-            no_reserve.margin_without_stopping,
-            with_reserve.margin_without_stopping,
+            (no_reserve - with_reserve - MARGIN).abs() < 0.01,
+            "{no_reserve} vs {with_reserve}",
         );
     }
 
@@ -613,5 +594,69 @@ mod tests {
                 w[1].label,
             );
         }
+    }
+
+    /// Makes the race `extra_laps` longer, drives `laps` more laps at exactly the reference rate,
+    /// and returns the stop count and the budget of each frame.
+    fn drive_at_reference(
+        scenario: Scenario,
+        extra_laps: i32,
+        laps: i32,
+    ) -> Vec<(i32, MaxSustainableRate)> {
+        const FRAMES_PER_LAP: i32 = 100;
+        let mut state = scenario.build();
+        if scenario != Scenario::Timed {
+            state.latest_frame.session_laps_total += extra_laps;
+        }
+        state.latest_frame.session_laps_remain_ex += extra_laps;
+        let rates = Rates::from_state(&state, state.get_effective_total_laps());
+        let reference = rates.reference().unwrap();
+        let first = state.latest_frame.clone();
+        let mut frames = Vec::new();
+        for frame in 0..laps * FRAMES_PER_LAP {
+            let driven = frame as f32 / FRAMES_PER_LAP as f32;
+            let position = first.lap_dist_pct + driven;
+            let new_laps = position.floor() as i32;
+            let now = &mut state.latest_frame;
+            now.lap_dist_pct = position.fract();
+            now.lap_current = first.lap_current + new_laps;
+            now.leader_lap = first.leader_lap + new_laps;
+            now.session_laps_remain_ex = first.session_laps_remain_ex - new_laps;
+            now.fuel_level = first.fuel_level - driven * reference;
+            state.current_lap = now.lap_current;
+            let budget = compute_max_sustainable(&state, reference, rates.push, CAP).unwrap();
+            frames.push((stops_at(&state, reference, CAP), budget));
+        }
+        frames
+    }
+
+    #[test]
+    fn a_steady_pace_does_not_change_the_plan() {
+        for scenario in [Scenario::MidRace, Scenario::Yellow, Scenario::Timed] {
+            for extra_laps in 0..60 {
+                let frames = drive_at_reference(scenario, extra_laps, 3);
+                // The limit of the rate can move slowly, because the car drives below it.
+                for pair in frames.windows(2) {
+                    let [(stops_before, before), (stops_after, after)] = pair else {
+                        unreachable!("windows(2) gives pairs")
+                    };
+                    assert!(
+                        stops_before == stops_after
+                            && before.unconstrained == after.unconstrained
+                            && (before.fuel_per_lap - after.fuel_per_lap).abs() < 0.005,
+                        "{scenario:?} + {extra_laps} laps: {pair:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drivable_rate_uses_push_only_above_the_reference() {
+        let fallback = 2.0 * (1.0 + MAX_REPORTABLE_HEADROOM_FRAC);
+
+        assert_eq!(drivable_rate(2.0, Some(2.1)), 2.1);
+        assert_eq!(drivable_rate(2.0, Some(2.0)), fallback);
+        assert_eq!(drivable_rate(2.0, None), fallback);
     }
 }
