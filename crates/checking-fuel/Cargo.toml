@@ -8,10 +8,11 @@ edition.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 keywords.workspace = true
+categories = ["games", "simulation"]
 
 [lib]
 bench = false
 
 [dependencies]
 checking-protocol = { path = "../checking-protocol", version = "0.1.0" }
-chrono = { version = "0.4", features = ["serde"] }
+chrono = "0.4"

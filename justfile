@@ -14,6 +14,9 @@ cross-image:
 
 shaders_dir := justfile_directory() / "target/gpui-shaders"
 
+# The digest pins the image, because its output goes into the released binary.
+fxc_image := "gwihlidal/fxc@sha256:6f566808fa3f51993f1d839931a7560907edd90f84133edaa40fc0af0c57dbda"
+
 # gpui draws with Direct3D 11. On Windows, its build script compiles the HLSL
 # shaders with fxc.exe, which runs only on Windows. A cross build reads them from
 # GPUI_SHADERS_DIR. This recipe runs Microsoft fxc.exe under Wine in the
@@ -29,7 +32,9 @@ gpui-shaders:
     hlsl="$(dirname "$renderer")/src/shaders.hlsl"
     out={{shaders_dir}}
     mkdir -p "$out"
-    if [ "$out/quad_vs.cso" -nt "$hlsl" ]; then
+    # Cargo gives the source an old date, so compare the content. The loop below
+    # makes `polychrome_sprite_ps.cso` last.
+    if [ -s "$out/polychrome_sprite_ps.cso" ] && cmp -s "$hlsl" "$out/shaders.hlsl"; then
         exit 0
     fi
     rm -f "$out"/*.cso
@@ -39,7 +44,7 @@ gpui-shaders:
         for stage in "vertex vs" "fragment ps"; do
             set -- $stage
             docker run --rm -e WINEDLLOVERRIDES=d3dcompiler_47=n \
-                -v "$out":/work -w /work --entrypoint wine gwihlidal/fxc \
+                -v "$out":/work -w /work --entrypoint wine {{fxc_image}} \
                 /fxc/fxc.exe /nologo /T "${2}_4_1" /E "${module}_$1" \
                 /Fo "${module}_$2.cso" /O3 shaders.hlsl > /dev/null
             [ -s "$out/${module}_$2.cso" ] || { echo "fxc failed: ${module}_$2"; exit 1; }
@@ -74,9 +79,53 @@ windows_target := "x86_64-pc-windows-gnu"
 dist: cross-image gpui-shaders
     GPUI_SHADERS_DIR={{shaders_dir}} cross build --locked --profile dist --target {{windows_target}} --bin checking
 
-# The zip holds the Windows binary, the README and the licenses.
+# The licenses of the crates, of the Rust standard library and of the MinGW
+# runtime require these texts in a binary release.
+# Write the licenses of all the code in the Windows binary to target/third-party-licenses/.
+third-party-licenses: cross-image
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=target/third-party-licenses
+    rm -rf "$out"
+    mkdir -p "$out/texts"
+    cargo metadata --format-version 1 --locked --filter-platform {{windows_target}} \
+        | jq -r '.packages[] | select(.source != null)
+            | [.name, .version, .manifest_path, .license // "see the text",
+               .repository // "https://crates.io/crates/" + .name, (.authors | join(", "))]
+            | @tsv' | sort > "$out/packages.tsv"
+    cargo tree --locked -p checking-cli --target {{windows_target}} -e normal --prefix none \
+        | awk '{ print $1 "\t" substr($2, 2) }' | sort -u > "$out/linked.tsv"
+    list="$out/THIRD-PARTY-LICENSES.txt"
+    echo "checking contains these packages. The license texts come after the list." > "$list"
+    # Many packages have the same text, so each text is in the file one time.
+    while IFS=$'\t' read -r name version manifest license repository authors; do
+        grep -qxF "$name"$'\t'"$version" "$out/linked.tsv" || continue
+        printf '\n%s %s\n  License: %s\n  Source: %s\n' \
+            "$name" "$version" "$license" "$repository" >> "$list"
+        dir=$(dirname "$manifest")
+        found=
+        while IFS= read -r -d '' file; do
+            found=1
+            hash=$(sha256sum < "$file" | cut -c 1-12)
+            cp "$file" "$out/texts/$hash"
+            echo "  Text: $hash (${file#"$dir"/})" >> "$list"
+        done < <(find "$dir" -maxdepth 2 -type f \( -ipath "$dir/licen[cs]e*" \
+            -o -ipath "$dir/copy*" -o -ipath "$dir/notice*" -o -ipath "$dir/unlicense*" \) -print0 | sort -z)
+        # LICENSE-MIT and LICENSE-APACHE of the zip have the text of these licenses.
+        [ -n "$found" ] || echo "  Authors: ${authors:-see the source}. The package has no license file." >> "$list"
+    done < "$out/packages.tsv"
+    for text in "$out"/texts/*; do
+        printf '\n\n===== Text: %s =====\n\n' "$(basename "$text")" >> "$list"
+        cat "$text" >> "$list"
+    done
+    printf '\n\n===== MinGW-w64 runtime =====\n\n' >> "$list"
+    docker run --rm checking-cross-win-ai:latest \
+        cat /usr/share/licenses/mingw-w64-crt/COPYING.MinGW-w64-runtime.txt >> "$list"
+    cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$out/RUST-LIBRARY-LICENSES.html"
+
+# The zip holds the Windows binary, the README and the licenses, also those of the dependencies.
 # Put the assets of a release in target/release-assets/. Give the tag, as `v0.1.0`.
-release-assets tag: dist
+release-assets tag: dist third-party-licenses
     #!/usr/bin/env bash
     set -euo pipefail
     out=target/release-assets
@@ -84,5 +133,7 @@ release-assets tag: dist
     mkdir -p "$out"
     zip --junk-paths "$out/checking-{{tag}}-{{windows_target}}.zip" \
         "target/{{windows_target}}/dist/checking.exe" \
-        README.md LICENSE-APACHE LICENSE-MIT
+        README.md LICENSE-APACHE LICENSE-MIT \
+        target/third-party-licenses/THIRD-PARTY-LICENSES.txt \
+        target/third-party-licenses/RUST-LIBRARY-LICENSES.html
     ls "$out"

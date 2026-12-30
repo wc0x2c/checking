@@ -23,8 +23,15 @@ Or build from the published source in crates.io.
 $ cargo install checking-cli --locked
 ```
 
-On Linux, the app shows telemetry from a Windows computer. The build needs the
-development packages of `libxcb`, `libxkbcommon` and `libxkbcommon-x11`.
+The build needs Rust 1.101 or later. On Windows, it also needs the Windows SDK,
+because `fxc.exe` compiles the shaders.
+
+On Linux, the app shows telemetry from a Windows computer. To install the
+libraries that the build needs on Ubuntu:
+```
+$ sudo apt install gcc pkg-config libfontconfig1-dev \
+    libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+```
 
 ## First session
 1. Start `checking.exe`, and then go on track in iRacing. The status row turns
@@ -35,17 +42,20 @@ development packages of `libxcb`, `libxkbcommon` and `libxkbcommon-x11`.
    with a yellow flag or a pit stop do not count.
 
 ## A second computer
-On the iRacing computer, set `sender_target` in
-`%APPDATA%\checking\overlay_config.toml` to the address of the second computer,
-for example `sender_target = "192.168.1.20:5555"`. Then start the app again on
-both computers. They must have the same version of the app.
+1. On the iRacing computer, change an option on the Options page, because the
+   first change makes the settings file. Then close the app.
+2. In `%APPDATA%\checking\overlay_config.toml`, set `sender_target` to the address
+   of the second computer, for example `sender_target = "192.168.1.20:5555"`.
+3. On the second computer, let the firewall accept TCP port 5555.
+4. Start the same version of the app on both computers.
 
 The connection has no password and no encryption, so use it only on a network
 that you trust.
 
 ## Problems
 The Errors page shows problems with the connection and the settings. The log is
-in `%APPDATA%\checking\checking.log`.
+in `%APPDATA%\checking\checking.log`. On Linux, the app writes its log to the
+terminal, and its settings are in `~/.config/checking/overlay_config.toml`.
 
 ## Overlays
 Turn on each overlay on the Options page. Unlock the overlays there to move them.
@@ -92,6 +102,11 @@ just quick-test              # the unit tests
 just lint                    # rustfmt and clippy
 just release-assets v0.1.0   # the Windows zip of a release, with cross
 ```
+
+These commands need [just](https://github.com/casey/just) and
+[cargo-nextest](https://nexte.st). `just lint` also needs the MinGW compiler
+(`gcc-mingw-w64-x86-64` on Ubuntu). `just release-assets` also needs Docker,
+[cross](https://github.com/cross-rs/cross), `jq` and `zip`.
 
 ## License
 MIT or Apache-2.0, at your option.

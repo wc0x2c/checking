@@ -11,6 +11,8 @@ jobs:
   # Publish the crates, create the tag, and create the GitHub release.
   release-plz-release:
     name: release-plz release
+    # A fork must not try to publish.
+    if: github.repository == 'wc0x2c/checking'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -27,7 +29,7 @@ jobs:
         run: rustup show
       # `cargo publish` builds each crate before the upload.
       - name: Install the libraries that the GUI links
-        run: sudo apt-get update && sudo apt-get install --yes libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Run release-plz
         id: release-plz
         uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144
@@ -49,6 +51,7 @@ jobs:
   # Open or update the release pull request with the version and changelog changes.
   release-plz-pr:
     name: release-plz pr
+    if: github.repository == 'wc0x2c/checking'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -85,6 +88,8 @@ jobs:
         with:
           # Build the released commit, not the most recent commit on master.
           ref: ${{ env.TAG }}
+          # The build runs third-party code, which must not get the write token.
+          persist-credentials: false
 
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup show
