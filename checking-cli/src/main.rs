@@ -8,6 +8,7 @@ use gpui::{AppContext, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, si
 use gpui_component::{ActiveTheme as _, Root, Theme, ThemeMode};
 
 mod app;
+mod arb;
 mod cards;
 mod config;
 mod lap_fuel;

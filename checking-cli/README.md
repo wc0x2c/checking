@@ -13,6 +13,8 @@ windows are transparent, and the game shows through the overlay cards.
 - Shows a fuel use chart with a line for each strategy.
 - Shows a pit stop table with the pit lap and the fuel to add.
 - Shows a fuel table for each lap, with a color for each strategy.
+- Shows a grid of the anti-roll bar settings, with the balance and the roll
+  stiffness of each setting.
 - Shows a warning when you are one or more laps behind the leader.
 
 ## Build

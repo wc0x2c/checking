@@ -1,5 +1,6 @@
 //! The main window: the header, the connection status, the tab bar and the page of each tab.
 
+mod bars;
 mod debug;
 mod errors;
 mod fuel;
@@ -20,6 +21,7 @@ use crate::ui::{self, CARD_LINE_HEIGHT, Color, GREEN, LIGHT_GRAY, YELLOW, num, t
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Fuel,
+    Bars,
     Debug,
     Sender,
     Options,
@@ -28,8 +30,9 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Fuel,
+        Self::Bars,
         Self::Debug,
         Self::Sender,
         Self::Options,
@@ -43,6 +46,7 @@ impl Page {
     pub fn label(self, error_count: usize) -> String {
         match self {
             Self::Fuel => "Fuel".into(),
+            Self::Bars => "Bars".into(),
             Self::Debug => "Debug".into(),
             Self::Sender => "Sender".into(),
             Self::Options => "Options".into(),
@@ -93,6 +97,7 @@ fn compute_simulations(state: &AppState) -> Option<[SimulationResult; 4]> {
 pub struct MainView {
     model: Entity<AppModel>,
     page: Page,
+    bars: bars::BarsPage,
     options: options::OptionsPage,
     simulation_cache: Option<(SimulationKey, Option<[SimulationResult; 4]>)>,
 }
@@ -100,10 +105,12 @@ pub struct MainView {
 impl MainView {
     pub fn new(model: Entity<AppModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        let bars = bars::BarsPage::new(model.clone(), cx);
         let options = options::OptionsPage::new(model.clone(), window, cx);
         Self {
             model,
             page: Page::Fuel,
+            bars,
             options,
             simulation_cache: None,
         }
@@ -187,6 +194,7 @@ impl Render for MainView {
                     )
                     .into_any_element()
                 }
+                Page::Bars => self.bars.render(config.arb, window, cx).into_any_element(),
                 Page::Debug => debug::render(&state).into_any_element(),
                 Page::Sender => {
                     let sender = model.read(cx).sender_state.lock().unwrap().clone();

@@ -1,3 +1,4 @@
+use crate::arb::ArbConfig;
 use crate::weight_jacker::WeightJackerConfig;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -29,6 +30,8 @@ pub struct OverlayConfig {
     pub radar: RadarOverlayConfig,
     #[serde(default)]
     pub weight_jacker: WeightJackerConfig,
+    #[serde(default)]
+    pub arb: ArbConfig,
     #[serde(default)]
     pub locked: bool,
     #[serde(default = "default_extra_liters")]
@@ -215,6 +218,7 @@ impl Default for OverlayConfig {
             },
             radar: RadarOverlayConfig::default(),
             weight_jacker: WeightJackerConfig::default(),
+            arb: ArbConfig::default(),
             locked: true, // The windows cannot move until you unlock them.
             extra_liters: default_extra_liters(),
             fuel_tank_pct: None,
@@ -315,6 +319,7 @@ height = 120.0
 
         // The new settings get their default values, and the parse does not fail.
         assert_eq!(cfg.weight_jacker, WeightJackerConfig::default());
+        assert_eq!(cfg.arb, ArbConfig::default());
         assert_eq!(cfg.radar.range_m, default_radar_range_m());
         assert_eq!(
             cfg.radar.fallback_car_length_m,
