@@ -4,6 +4,7 @@
 //! `DriverCarFuelMaxLtr` and the limit in `DriverCarMaxFuelPct`, both in the `DriverInfo` section
 //! of the session YAML. `DriverCarMaxFuelPct` is a fraction, thus 1.000 is a full tank.
 
+use crate::session_info::parse_driver_info;
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
@@ -24,7 +25,7 @@ struct DriverFuel {
 /// limit of the session. Returns `None` when the YAML has no tank size. A limit that is not there,
 /// or that is not more than 0 and not more than 1, is a full tank.
 pub fn session_max_fuel_ltr(yaml: &str) -> Option<f32> {
-    let fuel = serde_yaml::from_str::<SessionFuel>(yaml).ok()?.driver_info;
+    let fuel = parse_driver_info::<SessionFuel>(yaml).ok()?.driver_info;
     let tank = fuel.fuel_max_ltr.filter(|v| v.is_finite() && *v > 0.0)?;
     let fraction = fuel
         .max_fuel_fraction
@@ -83,6 +84,12 @@ mod tests {
     #[test]
     fn no_limit_in_the_yaml_is_a_full_tank() {
         let text = yaml(" DriverCarFuelMaxLtr: 70.000\n");
+        assert_eq!(session_max_fuel_ltr(&text), Some(70.0));
+    }
+
+    #[test]
+    fn a_name_that_is_not_valid_yaml_does_not_hide_the_tank() {
+        let text = yaml(" DriverCarFuelMaxLtr: 70.000\n").replace("Pace Car", "[TAG] Ann: Lee");
         assert_eq!(session_max_fuel_ltr(&text), Some(70.0));
     }
 

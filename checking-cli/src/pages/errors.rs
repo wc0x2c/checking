@@ -1,4 +1,4 @@
-//! The Errors page: the parse and data errors of this session, the newest first.
+//! The Errors page: the problems of the app since it started, the newest first.
 
 use checking_fuel::AppState;
 use gpui::{Entity, IntoElement, ParentElement, Styled, div, px};
@@ -16,7 +16,7 @@ pub fn render(state: &AppState, model: &Entity<AppModel>) -> impl IntoElement {
         .flex()
         .items_center()
         .justify_between()
-        .child(heading("Parsing Errors", 24.0, WHITE))
+        .child(heading("Errors", 24.0, WHITE))
         .child(
             Button::new("clear-errors")
                 .label("Clear All")
@@ -32,7 +32,7 @@ pub fn render(state: &AppState, model: &Entity<AppModel>) -> impl IntoElement {
         .gap(px(8.0))
         .child(header)
         .child(text(
-            "This page shows parsing and data errors that occur during operation.",
+            "This page shows problems with the settings, the network and the telemetry data.",
             14.0,
             GRAY,
         ));

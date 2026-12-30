@@ -4,14 +4,15 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use checking_fuel::{AppState, SenderState};
+use checking_fuel::{AppState, ParseError, SenderState};
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, Context, Entity, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, point, px, size,
+    App, AppContext, AsyncApp, Bounds, Context, Entity, Pixels, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::config::OverlayConfig;
 use crate::overlay::{OverlayKind, OverlaySize, OverlayView};
+use crate::report::report;
 use crate::weight_jacker::WeightJackerConfig;
 
 /// Interval between two repaints. 30 FPS is fast enough for race data and uses less CPU than a
@@ -30,6 +31,7 @@ pub struct AppModel {
     synced_sizes: Vec<(OverlayKind, (f32, f32))>,
     /// The overlays whose window is about to open. A window opens in a later frame.
     opening: Vec<OverlayKind>,
+    geometry_save: SaveTimer,
 }
 
 impl AppModel {
@@ -47,6 +49,7 @@ impl AppModel {
             overlays: Vec::new(),
             synced_sizes: Vec::new(),
             opening: Vec::new(),
+            geometry_save: SaveTimer::default(),
         }
     }
 
@@ -63,10 +66,19 @@ impl AppModel {
     /// Saves the config, and gives the weight jacker settings to the input thread.
     pub fn save(&mut self, cx: &mut Context<Self>) {
         *self.weight_jacker_config.lock().unwrap() = self.config.weight_jacker;
-        if let Err(e) = self.config.save() {
-            log::error!("Cannot save the config: {e}");
+        self.geometry_save = SaveTimer::default();
+        if let Err(e) = self.config.save(&OverlayConfig::config_path()) {
+            let message = format!("Cannot save the settings: {e:#}");
+            report(&self.state, ParseError::new("Config", "IO", message));
         }
         cx.notify();
+    }
+
+    /// Saves the overlay positions if they changed since the last save.
+    pub fn save_pending(&mut self, cx: &mut Context<Self>) {
+        if self.geometry_save.is_pending() {
+            self.save(cx);
+        }
     }
 
     pub fn set_overlay_enabled(
@@ -80,14 +92,9 @@ impl AppModel {
         });
     }
 
-    /// Locks or unlocks the overlay positions. The positions are saved when the overlays lock.
+    /// Locks or unlocks the overlay positions.
     pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
-        self.config.locked = locked;
-        if locked {
-            self.save(cx);
-        } else {
-            cx.notify();
-        }
+        self.update_config(cx, |config| config.locked = locked);
     }
 
     /// Puts all overlays at their default positions and sizes, and keeps which ones are on. The
@@ -110,6 +117,34 @@ impl AppModel {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
         self.save(cx);
+    }
+}
+
+/// Delays the save of the overlay positions until the user stops moving an overlay. Without the
+/// delay, the app would write the config file on each frame of the move.
+#[derive(Debug, Default)]
+struct SaveTimer {
+    /// The number of frames since the last change, or `None` if there is nothing to save.
+    frames_since_change: Option<u32>,
+}
+
+impl SaveTimer {
+    /// About 0.5 s.
+    const DELAY_FRAMES: u32 = 15;
+
+    /// Counts one frame. Returns true if it is time to save.
+    fn tick(&mut self, changed: bool) -> bool {
+        self.frames_since_change = if changed {
+            Some(0)
+        } else {
+            self.frames_since_change.map(|frames| frames + 1)
+        };
+        self.frames_since_change
+            .is_some_and(|frames| frames >= Self::DELAY_FRAMES)
+    }
+
+    fn is_pending(&self) -> bool {
+        self.frames_since_change.is_some()
     }
 }
 
@@ -151,7 +186,7 @@ pub enum SizeSource {
 
 /// Compares the config size and the window size with the size after the last frame.
 pub fn size_source(config: (f32, f32), window: (f32, f32), last: Option<(f32, f32)>) -> SizeSource {
-    let same = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() <= 0.5 && (a.1 - b.1).abs() <= 0.5;
+    let same = |a, b| !differs(a, b);
     match last {
         _ if same(config, window) => SizeSource::Unchanged,
         Some(last) if !same(config, last) => SizeSource::Config,
@@ -159,6 +194,11 @@ pub fn size_source(config: (f32, f32), window: (f32, f32), last: Option<(f32, f3
         // The first frame of a new window: the window opened with the config size.
         None => SizeSource::Config,
     }
+}
+
+/// Tells if two positions or sizes differ by more than the rounding to device pixels.
+fn differs(a: (f32, f32), b: (f32, f32)) -> bool {
+    (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5
 }
 
 pub fn overlay_action(enabled: bool, open: bool) -> OverlayAction {
@@ -254,8 +294,10 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
             .map(|(kind, b)| (*kind, (f32::from(b.size.width), f32::from(b.size.height))))
             .collect();
         let locked = m.config.locked;
+        let mut moved = false;
         for (kind, bounds) in geometry {
             let window = kind.window_config_mut(&mut m.config);
+            let window_before = window.clone();
             // A locked overlay cannot move, so its saved position stays as it is.
             if !locked {
                 window.x = f32::from(bounds.origin.x);
@@ -263,6 +305,18 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
             }
             window.width = f32::from(bounds.size.width);
             window.height = f32::from(bounds.size.height);
+            // An overlay that fits its card changes its size with the text, so its size does not
+            // need a save.
+            let resized = kind.size() == OverlaySize::FromConfig
+                && differs(
+                    (window.width, window.height),
+                    (window_before.width, window_before.height),
+                );
+            moved |= !locked
+                && (resized || differs((window.x, window.y), (window_before.x, window_before.y)));
+        }
+        if m.geometry_save.tick(moved) {
+            m.save(cx);
         }
         if !closed_outside.is_empty() {
             m.save(cx);
@@ -270,14 +324,57 @@ fn sync_overlays(model: &Entity<AppModel>, cx: &mut App) {
     });
 }
 
+/// Finds the display for a window whose saved position is `saved`. If no display is there, for
+/// example because the user disconnected it, the window goes to its default position on the first
+/// display.
+///
+/// On Windows, gpui needs the display. Without it, gpui moves a window that is not on the primary
+/// display to the primary display.
+fn place_window<Id: Copy>(
+    saved: Bounds<Pixels>,
+    default: Bounds<Pixels>,
+    displays: &[(Id, Bounds<Pixels>)],
+) -> (Option<Id>, Bounds<Pixels>) {
+    let display_at = |window: Bounds<Pixels>| {
+        displays
+            .iter()
+            .find(|(_, display)| display.contains(&window.center()))
+            .map(|(id, _)| *id)
+    };
+    if let Some(id) = display_at(saved) {
+        return (Some(id), saved);
+    }
+    if let Some(id) = display_at(default) {
+        return (Some(id), default);
+    }
+    match displays.first() {
+        Some((id, display)) => {
+            let centered = Bounds::centered_at(display.center(), default.size);
+            (Some(*id), centered)
+        }
+        None => (None, saved),
+    }
+}
+
 /// Opens the window of an overlay. The window opens in a later frame, and then goes into the
 /// list of open overlays.
 fn open_overlay(kind: OverlayKind, config: &OverlayConfig, model: &Entity<AppModel>, cx: &mut App) {
     let window_config = kind.window_config(config);
-    let bounds = Bounds {
-        origin: point(px(window_config.x), px(window_config.y)),
-        size: size(px(window_config.width), px(window_config.height)),
-    };
+    let defaults = OverlayConfig::default();
+    let default_window = kind.window_config(&defaults);
+    let window_size = size(px(window_config.width), px(window_config.height));
+    let bounds = Bounds::new(point(px(window_config.x), px(window_config.y)), window_size);
+    let default_bounds = Bounds::new(
+        point(px(default_window.x), px(default_window.y)),
+        window_size,
+    );
+    let displays: Vec<_> = cx
+        .primary_display()
+        .into_iter()
+        .chain(cx.displays())
+        .map(|display| (display.id(), display.bounds()))
+        .collect();
+    let (display_id, bounds) = place_window(bounds, default_bounds, &displays);
     let view_model = model.clone();
     let task = cx.open_window(
         WindowOptions {
@@ -288,6 +385,7 @@ fn open_overlay(kind: OverlayKind, config: &OverlayConfig, model: &Entity<AppMod
             // from the game when it opens.
             kind: WindowKind::PopUp,
             focus: false,
+            display_id,
             is_resizable: kind.size() == OverlaySize::FromConfig,
             ..Default::default()
         },
@@ -304,7 +402,15 @@ fn open_overlay(kind: OverlayKind, config: &OverlayConfig, model: &Entity<AppMod
             m.opening.retain(|k| *k != kind);
             match result {
                 Ok(handle) => m.overlays.push((kind, handle)),
-                Err(e) => log::error!("Cannot open the {} overlay: {e}", kind.title()),
+                Err(e) => {
+                    // Without this, each frame would try to open the window again.
+                    kind.window_config_mut(&mut m.config).enabled = false;
+                    let message = format!(
+                        "Cannot open the {} overlay: {e:#}. Turn it on again on the Options page.",
+                        kind.title()
+                    );
+                    report(&m.state, ParseError::new("Overlay", "Window", message));
+                }
             }
         });
     })
@@ -352,6 +458,56 @@ mod tests {
         assert_eq!(
             size_source((400.0, 600.0), (400.4, 599.6), Some((1.0, 1.0))),
             SizeSource::Unchanged
+        );
+    }
+
+    #[test]
+    fn positions_are_saved_after_the_move_stops() {
+        let mut timer = SaveTimer::default();
+        assert!(!timer.tick(false) && !timer.is_pending());
+        for changed in [true, false, true] {
+            assert!(!timer.tick(changed));
+            assert!(timer.is_pending());
+        }
+        let frames_to_save = (1..100).find(|_| timer.tick(false));
+        assert_eq!(frames_to_save, Some(SaveTimer::DELAY_FRAMES));
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    #[test]
+    fn a_window_opens_on_the_display_of_its_position() {
+        let default = bounds(100.0, 100.0, 200.0, 100.0);
+        let displays = [
+            (1, bounds(0.0, 0.0, 1920.0, 1080.0)),
+            (2, bounds(-1920.0, 0.0, 1920.0, 1080.0)),
+        ];
+        let on_first = bounds(500.0, 500.0, 200.0, 100.0);
+        let on_second = bounds(-900.0, 500.0, 200.0, 100.0);
+        let on_no_display = bounds(2500.0, 500.0, 200.0, 100.0);
+        for (saved, expected) in [
+            (on_first, (Some(1), on_first)),
+            (on_second, (Some(2), on_second)),
+            (on_no_display, (Some(1), default)),
+        ] {
+            assert_eq!(place_window(saved, default, &displays), expected);
+        }
+
+        // The default position of the right radar is not on a small display.
+        let radar = bounds(1750.0, 400.0, 100.0, 100.0);
+        assert_eq!(
+            place_window(
+                on_no_display,
+                radar,
+                &[(1, bounds(0.0, 0.0, 1280.0, 720.0))]
+            ),
+            (Some(1), bounds(590.0, 310.0, 100.0, 100.0))
+        );
+        assert_eq!(
+            place_window::<i32>(on_second, default, &[]),
+            (None, on_second)
         );
     }
 }

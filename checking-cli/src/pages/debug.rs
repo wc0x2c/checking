@@ -35,13 +35,13 @@ pub fn render(state: &AppState) -> impl IntoElement {
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(heading("Debug: Fuel Estimations Over Time", 24.0, WHITE))
+        .child(heading("Debug: Fuel Estimates Over Time", 24.0, WHITE))
         .child(render_fuel_capacity_debug(state))
         .child(div().h(px(1.0)).w_full().bg(Color::gray(60)));
 
     if state.lap_snapshots.is_empty() {
         return page.child(text(
-            "Complete some laps to see fuel estimation charts.",
+            "The fuel estimate charts show after the first complete lap.",
             16.0,
             GRAY,
         ));
@@ -91,7 +91,7 @@ pub fn render(state: &AppState) -> impl IntoElement {
     let yellow_count = snapshots.iter().filter(|s| s.was_yellow_lap).count();
 
     page.child(heading(
-        format!("Fuel Per Lap Estimations ({} laps)", snapshots.len()),
+        format!("Fuel Per Lap Estimates ({} laps)", snapshots.len()),
         18.0,
         WHITE,
     ))
@@ -157,7 +157,7 @@ fn render_fuel_capacity_debug(state: &AppState) -> Div {
                 "WARNING:",
                 text(
                     format!(
-                        "Max fuel ({:.1}L) differs from calculated ({calculated:.1}L) by {diff:.1}L - possible partial fuel!",
+                        "Max fuel ({:.1} L) and calculated capacity ({calculated:.1} L) differ by {diff:.1} L. The league possibly limits the fuel.",
                         frame.fuel_max_ltr
                     ),
                     14.0,
@@ -205,6 +205,8 @@ fn render_fuel_capacity_debug(state: &AppState) -> Div {
         .rev()
         .take(CAPACITY_TABLE_ROWS)
         .map(|snap| {
+            // The percentage in a snapshot is from the end of the lap.
+            let fuel_level_at_end = snap.fuel_level_at_start - snap.fuel_used.unwrap_or_default();
             row([
                 num(snap.lap_number.to_string(), 14.0, WHITE),
                 num(format!("{:.4}", snap.fuel_level_pct), 14.0, WHITE),
@@ -212,7 +214,7 @@ fn render_fuel_capacity_debug(state: &AppState) -> Div {
                 num(
                     format!(
                         "{:.1}",
-                        calculated_capacity(snap.fuel_level_at_start, snap.fuel_level_pct)
+                        calculated_capacity(fuel_level_at_end, snap.fuel_level_pct)
                     ),
                     14.0,
                     GREEN,

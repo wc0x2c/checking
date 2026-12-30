@@ -1,10 +1,10 @@
 //! Reads the `.ibt` telemetry files that iRacing records.
 
 use anyhow::{Context, Result, ensure};
+use core::fmt;
 use core::marker::PhantomData;
 use deku::ctx::Endian;
 use deku::prelude::*;
-use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -41,13 +41,12 @@ pub struct Sample {
     pub is_on_track: bool,
     pub is_on_pit_road: bool,
     pub ride_height_mm: Corners<f32>,
-    /// 0.0 if the driver cannot adjust the front bar of this car.
-    pub front_bar: f32,
-    /// 0.0 if the driver cannot adjust the rear bar of this car.
-    pub rear_bar: f32,
-    /// 0.0 if this car has no weight jacker.
-    pub weight_jacker: f32,
-    pub fuel_l: f32,
+    /// `None` if the driver cannot adjust the front bar of this car.
+    pub front_bar: Option<f32>,
+    /// `None` if the driver cannot adjust the rear bar of this car.
+    pub rear_bar: Option<f32>,
+    /// `None` if this car has no weight jacker.
+    pub weight_jacker: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +60,7 @@ pub struct Recording {
 
 impl Recording {
     /// Reads a file. The file can be one that iRacing still writes to, so an incomplete last row is
-    /// ignored. Returns an error if the file has no ride heights.
+    /// ignored. The cause of the error is [`MissingRideHeight`] if the file has no ride heights.
     pub fn read(path: &Path) -> Result<Self> {
         let file = File::open(path)
             .with_context(|| format!("Cannot open the telemetry file {}", path.display()))?;
@@ -120,16 +119,33 @@ impl Recording {
             samples.push(sample);
         }
 
-        let weekend = session_info.weekend_info;
         Ok(Self {
-            track_name: weekend
-                .track_display_name
-                .unwrap_or_else(|| "Unknown track".to_owned()),
-            is_fixed_setup: weekend.weekend_options.is_fixed_setup == Some(1),
+            track_name: session_info
+                .weekend_value("TrackDisplayName")
+                .unwrap_or("Unknown track")
+                .to_owned(),
+            is_fixed_setup: session_info.weekend_value("IsFixedSetup") == Some("1"),
             samples,
         })
     }
 }
+
+/// The file has no variable with this name, because the car does not record its ride heights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingRideHeight(pub &'static str);
+
+impl fmt::Display for MissingRideHeight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "The file has no ride heights: the variable {} is missing. \
+             Use a recording of a car that has them.",
+            self.0
+        )
+    }
+}
+
+impl core::error::Error for MissingRideHeight {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordingFile {
@@ -240,7 +256,6 @@ struct RowLayout {
     front_bar: Option<Variable<f32>>,
     rear_bar: Option<Variable<f32>>,
     weight_jacker: Option<Variable<f32>>,
-    fuel: Variable<f32>,
 }
 
 impl RowLayout {
@@ -253,12 +268,8 @@ impl RowLayout {
 
         let row_bytes = header.row_bytes as usize;
         let ride_height = |name| {
-            Variable::find(&variables, name, row_bytes)?.with_context(|| {
-                format!(
-                    "The file has no ride heights: the variable {name} is missing. \
-                     Use a recording of a car that has them."
-                )
-            })
+            Variable::find(&variables, name, row_bytes)?
+                .ok_or_else(|| anyhow::Error::from(MissingRideHeight(name)))
         };
         Ok(Self {
             session_time: Variable::require(&variables, "SessionTime", row_bytes)?,
@@ -276,16 +287,21 @@ impl RowLayout {
             front_bar: Variable::find(&variables, "dcAntiRollFront", row_bytes)?,
             rear_bar: Variable::find(&variables, "dcAntiRollRear", row_bytes)?,
             weight_jacker: Variable::find(&variables, "dcWeightJackerRight", row_bytes)?,
-            fuel: Variable::require(&variables, "FuelLevel", row_bytes)?,
         })
     }
 
     fn sample(&self, row: &[u8]) -> Result<Sample> {
-        let millimeters = |height_m: &Variable<f32>| height_m.read(row).map(|m| m * 1000.0);
+        // A height that is not a number is NaN, so that an infinite height is not a dip.
+        let millimeters = |height_m: &Variable<f32>| {
+            height_m
+                .read(row)
+                .map(|m| if m.is_finite() { m * 1000.0 } else { f32::NAN })
+        };
         let adjustment = |variable: &Option<Variable<f32>>| {
             variable
                 .as_ref()
-                .map_or(Ok(0.0), |variable| variable.read(row))
+                .map(|variable| variable.read(row))
+                .transpose()
         };
         Ok(Sample {
             session_time_s: self.session_time.read(row)?,
@@ -303,7 +319,6 @@ impl RowLayout {
             front_bar: adjustment(&self.front_bar)?,
             rear_bar: adjustment(&self.rear_bar)?,
             weight_jacker: adjustment(&self.weight_jacker)?,
-            fuel_l: self.fuel.read(row)?,
         })
     }
 }
@@ -377,14 +392,11 @@ impl RowValue for f64 {
     const TYPE_CODE: i32 = 5;
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct SessionInfo {
-    #[serde(rename = "WeekendInfo")]
-    weekend_info: WeekendInfo,
-}
+/// The session info text. It looks like YAML, but iRacing does not quote its values correctly. For
+/// example, `TrackDisplayName: [Legacy] Phoenix Raceway` is not valid YAML.
+struct SessionInfo(String);
 
 impl SessionInfo {
-    /// Returns the default if the session info is not valid, because the telemetry is still useful.
     fn read<R: Read + Seek>(reader: &mut R, header: &Header) -> Result<Self> {
         reader.seek(SeekFrom::Start(header.session_info_offset.into()))?;
         let mut text = Vec::new();
@@ -394,9 +406,9 @@ impl SessionInfo {
             .context("Cannot read the session info")?;
         let text = text.split(|&byte| byte == 0).next().unwrap_or_default();
 
-        // Some files are in Windows-1252. YAML does not permit the control characters that its
-        // bytes 0x80 to 0x9F become.
-        let text = str::from_utf8(text).map_or_else(
+        // Some files are in Windows-1252, which has printable characters at the bytes 0x80 to 0x9F.
+        // Unicode has control characters there.
+        Ok(Self(str::from_utf8(text).map_or_else(
             |_| {
                 text.iter()
                     .map(|&byte| match byte {
@@ -406,33 +418,20 @@ impl SessionInfo {
                     .collect()
             },
             str::to_owned,
-        );
+        )))
+    }
 
-        // iRacing does not always quote the names of the drivers correctly. Parse only the section
-        // that is necessary, so that a bad name in a different section does no harm.
-        let weekend_section = text
+    /// Returns the value of a key in the section `WeekendInfo`, or `None` if it is missing or empty.
+    fn weekend_value(&self, key: &str) -> Option<&str> {
+        self.0
             .lines()
             .skip_while(|line| line.trim_end() != "WeekendInfo:")
-            .enumerate()
-            .take_while(|(index, line)| *index == 0 || line.is_empty() || line.starts_with(' '))
-            .flat_map(|(_, line)| [line, "\n"])
-            .collect::<String>();
-        Ok(serde_yaml::from_str(&weekend_section).unwrap_or_default())
+            .skip(1)
+            .take_while(|line| line.is_empty() || line.starts_with(' '))
+            .find_map(|line| line.trim().strip_prefix(key)?.strip_prefix(':'))
+            .map(|value| value.trim().trim_matches('"'))
+            .filter(|value| !value.is_empty())
     }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct WeekendInfo {
-    #[serde(rename = "TrackDisplayName")]
-    track_display_name: Option<String>,
-    #[serde(default, rename = "WeekendOptions")]
-    weekend_options: WeekendOptions,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct WeekendOptions {
-    #[serde(rename = "IsFixedSetup")]
-    is_fixed_setup: Option<i32>,
 }
 
 #[cfg(test)]
@@ -449,7 +448,7 @@ mod tests {
         WeekendOptions:\n  IsFixedSetup: 1\n\nDriverInfo:\n UserName: \"bad\" name: [\n";
 
     /// The first variable is one that `Recording` does not use.
-    const VARIABLES: [(&str, i32); 15] = [
+    const VARIABLES: [(&str, i32); 14] = [
         ("SessionTick", 2),
         ("SessionTime", 5),
         ("Lap", 2),
@@ -464,7 +463,6 @@ mod tests {
         ("dcAntiRollFront", 4),
         ("dcAntiRollRear", 4),
         ("dcWeightJackerRight", 4),
-        ("FuelLevel", 4),
     ];
 
     fn samples() -> Vec<Sample> {
@@ -481,10 +479,9 @@ mod tests {
                 left_rear: 125.0,
                 right_rear: 0.0,
             },
-            front_bar: 2.0,
-            rear_bar: 5.0,
-            weight_jacker: -3.0,
-            fuel_l: 60.5,
+            front_bar: Some(2.0),
+            rear_bar: Some(5.0),
+            weight_jacker: Some(-3.0),
         };
         let second = Sample {
             lap: 4,
@@ -508,10 +505,13 @@ mod tests {
             "RFrideHeight" => (height.right_front / 1000.0).to_le_bytes().to_vec(),
             "LRrideHeight" => (height.left_rear / 1000.0).to_le_bytes().to_vec(),
             "RRrideHeight" => (height.right_rear / 1000.0).to_le_bytes().to_vec(),
-            "dcAntiRollFront" => sample.front_bar.to_le_bytes().to_vec(),
-            "dcAntiRollRear" => sample.rear_bar.to_le_bytes().to_vec(),
-            "dcWeightJackerRight" => sample.weight_jacker.to_le_bytes().to_vec(),
-            "FuelLevel" => sample.fuel_l.to_le_bytes().to_vec(),
+            "dcAntiRollFront" => sample.front_bar.unwrap_or_default().to_le_bytes().to_vec(),
+            "dcAntiRollRear" => sample.rear_bar.unwrap_or_default().to_le_bytes().to_vec(),
+            "dcWeightJackerRight" => sample
+                .weight_jacker
+                .unwrap_or_default()
+                .to_le_bytes()
+                .to_vec(),
             _ => vec![0xFF; 4],
         }
     }
@@ -584,14 +584,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_adjustments_are_zero() {
+    fn missing_adjustments_have_no_value() {
         let missing = ["dcAntiRollFront", "dcAntiRollRear", "dcWeightJackerRight"];
         let expected = samples()
             .into_iter()
             .map(|sample| Sample {
-                front_bar: 0.0,
-                rear_bar: 0.0,
-                weight_jacker: 0.0,
+                front_bar: None,
+                rear_bar: None,
+                weight_jacker: None,
                 ..sample
             })
             .collect::<Vec<_>>();
@@ -601,9 +601,17 @@ mod tests {
 
     #[test]
     fn session_info_can_be_bad_or_in_windows_1252() {
-        let cases: [(&[u8], &str); 4] = [
+        let cases: [(&[u8], &str); 6] = [
             (b"", "Unknown track"),
-            (b"WeekendInfo:\n TrackDisplayName: [\n", "Unknown track"),
+            (b"WeekendInfo:\n TrackDisplayName:\n", "Unknown track"),
+            (
+                b"DriverInfo:\n TrackDisplayName: Bad\nWeekendInfo:\nX:\n TrackDisplayName: Bad\n",
+                "Unknown track",
+            ),
+            (
+                b"WeekendInfo:\n TrackDisplayName: [Legacy] Phoenix Raceway - 2008\n",
+                "[Legacy] Phoenix Raceway - 2008",
+            ),
             (
                 b"WeekendInfo:\n TrackDisplayName: Aut\xF3dromo \x92\n",
                 "Aut\u{F3}dromo \u{FFFD}",
@@ -627,10 +635,10 @@ mod tests {
 
     #[test]
     fn missing_variables_are_an_error() {
+        let error = read(&file_without(&["LRrideHeight"], b"")).unwrap_err();
         assert_eq!(
-            read_error(&file_without(&["LRrideHeight"], b"")),
-            "The file has no ride heights: the variable LRrideHeight is missing. \
-             Use a recording of a car that has them."
+            error.downcast_ref::<MissingRideHeight>(),
+            Some(&MissingRideHeight("LRrideHeight"))
         );
         assert_eq!(
             read_error(&file_without(&["Speed"], b"")),
@@ -641,7 +649,7 @@ mod tests {
     #[test]
     fn bad_header_values_are_an_error() {
         let good = file_without(&[], b"");
-        let rows_at = good.len() - 2 * 58;
+        let rows_at = good.len() - 2 * 54;
         let cases = [
             (
                 0,
@@ -693,7 +701,7 @@ mod tests {
                 VARIABLES_AT + VARIABLE_BYTES + 4,
                 -1,
                 "The file is corrupt: the variable SessionTime is at byte 4294967295 of a row of \
-                 58 bytes"
+                 54 bytes"
                     .to_owned(),
             ),
             // The byte 24 of a row is `IsOnTrack`.
@@ -707,10 +715,37 @@ mod tests {
     }
 
     #[test]
+    fn an_infinite_height_is_not_a_number() {
+        let mut file = file_without(&[], b"");
+        // The byte 26 of a row is `LFrideHeight`.
+        let height_at = file.len() - 2 * 54 + 26;
+        file[height_at..height_at + 4].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+        let height = read(&file).unwrap().samples[0].ride_height_mm;
+        assert!(height.left_front.is_nan());
+        assert_eq!(height.right_front, -250.0);
+    }
+
+    #[test]
+    fn a_truncated_or_damaged_file_does_not_panic() {
+        let good = file_without(&[], SESSION_INFO.as_bytes());
+        for length in (0..good.len()).step_by(5) {
+            let _ = Recording::parse(&mut Cursor::new(&good[..length]), length as u64);
+        }
+        // The header and the first two variables.
+        for at in 0..VARIABLES_AT + 2 * VARIABLE_BYTES {
+            for value in [0x00, 0x7F, 0x80, 0xFF] {
+                let mut file = good.clone();
+                file[at] = value;
+                let _ = Recording::parse(&mut Cursor::new(&file), file.len() as u64);
+            }
+        }
+    }
+
+    #[test]
     fn too_many_rows_are_an_error() {
         let mut header = file_without(&[], b"");
         put(&mut header, ROWS_OFFSET_AT, 144);
-        let error = Recording::parse(&mut Cursor::new(header), 144 + 58 * (MAX_ROWS + 1))
+        let error = Recording::parse(&mut Cursor::new(header), 144 + 54 * (MAX_ROWS + 1))
             .expect_err("the limit is less than the number of rows");
         assert_eq!(
             error.to_string(),

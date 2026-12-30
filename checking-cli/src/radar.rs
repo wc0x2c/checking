@@ -13,6 +13,10 @@ use checking_fuel::{
 /// TrkLoc value for a car on the track surface.
 const TRK_LOC_ON_TRACK: i32 = 3;
 
+/// The largest longitudinal distance to a car that iRacing reports as alongside. A car that is
+/// farther away is a different car.
+const MAX_ALONGSIDE_DISTANCE_M: f32 = 15.0;
+
 /// A car alongside on one side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RadarTarget {
@@ -69,13 +73,11 @@ pub fn analyze_radar(
 
             let delta_m =
                 wrapped_pct_delta(driver.lap_dist_pct, player.lap_dist_pct) * track_length;
-            candidates.push((delta_m, driver.car_class_id));
+            if delta_m.abs() <= MAX_ALONGSIDE_DISTANCE_M {
+                candidates.push((delta_m, driver.car_class_id));
+            }
         }
-        candidates.sort_by(|a, b| {
-            a.0.abs()
-                .partial_cmp(&b.0.abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        candidates.sort_by(|a, b| a.0.abs().total_cmp(&b.0.abs()));
     }
 
     // When there are cars on both sides, the two sides must show different
@@ -276,6 +278,18 @@ mod tests {
         let (left, _) = analyze_radar(&state, 4.5);
         let offset = left.expect("left target").offset_m;
         assert!(offset > 0.0 && offset < 10.0, "got {offset}");
+    }
+
+    #[test]
+    fn a_far_car_does_not_hide_the_car_alongside() {
+        let mut off_track = driver(1, 0.5002, 1);
+        off_track.track_surface = 0;
+        let state = state_with(
+            LR_CAR_LEFT,
+            vec![driver(0, 0.5, 1), off_track, driver(2, 0.55, 1)],
+        );
+        let (left, _) = analyze_radar(&state, 4.5);
+        assert_eq!(left.expect("left target").offset_m, 0.0);
     }
 
     // --- Bar geometry ---

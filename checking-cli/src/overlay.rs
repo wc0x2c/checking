@@ -47,11 +47,8 @@ const LAP_FUEL_CARD_MARGIN_Y: f32 = 10.0;
 /// Space between the fuel to add card and the lap fuel card.
 const LAP_FUEL_CARD_GAP: f32 = 4.0;
 
-/// Height of the input history graph in the pedal overlay.
-const PEDAL_GRAPH_HEIGHT: f32 = 140.0;
-
-/// Size of one radar strip.
-const RADAR_STRIP_SIZE: (f32, f32) = (24.0, 120.0);
+/// Width of one radar strip. Its height is the height of the overlay.
+const RADAR_STRIP_WIDTH: f32 = 24.0;
 
 /// Height of the minimap in the relative overlay.
 const MINIMAP_HEIGHT: f32 = 20.0;
@@ -388,13 +385,12 @@ fn render_content(kind: OverlayKind, state: &AppState, config: &OverlayConfig) -
     }
 }
 
-/// The text of the Laps Remaining value: remaining laps of the race, and the laps down if the car
-/// is lapped.
-fn laps_remaining_text(laps_remaining: f32, total_laps: i32, laps_down: i32) -> String {
-    if laps_down > 0 {
-        format!("{laps_remaining:.2} / {total_laps} (-{laps_down})")
-    } else {
-        format!("{laps_remaining:.2} / {total_laps}")
+/// The title of the Laps Remaining card, with the laps down if the car is lapped.
+fn laps_remaining_title(laps_down: i32) -> String {
+    match laps_down {
+        0 => "LAPS REMAINING".to_string(),
+        1 => "LAPS REMAINING (1 LAP DOWN)".to_string(),
+        laps => format!("LAPS REMAINING ({laps} LAPS DOWN)"),
     }
 }
 
@@ -402,11 +398,17 @@ const LAP_PROGRESS_BAR_COLOR: Color = Color::rgb(100, 150, 255);
 
 fn render_laps_remaining(state: &AppState) -> impl IntoElement {
     let total_laps = state.get_effective_total_laps();
-    let remaining = (total_laps as f32 - state.get_current_lap_fractional()).max(0.0);
+    // The lap number is 0 before the race starts, so the lap position can be negative.
+    let remaining = state.laps_to_go().min(total_laps as f32);
+    let value = if state.frame_count > 0 {
+        format!("{remaining:.2} / {total_laps}")
+    } else {
+        "-".to_string()
+    };
     let progress = state.latest_frame.lap_dist_pct;
     div().p(px(1.0)).child(cards::render_metric_card(
-        "LAPS REMAINING",
-        laps_remaining_text(remaining, total_laps, state.laps_down),
+        &laps_remaining_title(state.laps_down),
+        value,
         WHITE,
         Some((
             progress,
@@ -447,17 +449,14 @@ fn render_laps_left(
     color: Color,
     extra_liters: f32,
 ) -> AnyElement {
-    let laps = fuel_per_lap.map_or(0.0, |rate| state.laps_remaining(rate));
-    let (can_finish, fuel_margin) = match fuel_per_lap {
-        Some(rate) => state.calculate_fuel_margin(rate, extra_liters),
-        None => (false, 0.0),
-    };
+    let laps = fuel_per_lap.map(|rate| state.laps_remaining(rate));
+    let margin = fuel_per_lap.map(|rate| state.calculate_fuel_margin(rate, extra_liters).1);
     div()
         .p(px(1.0))
         .child(cards::render_laps_left_overlay_card(
             label,
             laps,
-            cards::laps_left_overlay_status(can_finish, fuel_margin, extra_liters),
+            cards::laps_left_overlay_status(margin),
             color,
         ))
         .into_any_element()
@@ -470,8 +469,8 @@ struct RelativeRow<'a> {
     lap_diff: i32,
 }
 
-/// The drivers near the player, with the cars in front at the top. Returns all drivers by track
-/// position when the player is not in the list.
+/// The drivers near the player, with the cars in front at the top. Returns the first drivers by
+/// track position when the player is not in the list.
 fn relative_rows<'a>(state: &'a AppState, num_positions: usize) -> Vec<RelativeRow<'a>> {
     let frame = &state.latest_frame;
     let Some(player) = frame
@@ -481,6 +480,7 @@ fn relative_rows<'a>(state: &'a AppState, num_positions: usize) -> Vec<RelativeR
     else {
         return sorted_by_track_position(&frame.drivers)
             .into_iter()
+            .take(num_positions)
             .map(|driver| RelativeRow {
                 driver,
                 time_delta: None,
@@ -503,11 +503,8 @@ fn relative_rows<'a>(state: &'a AppState, num_positions: usize) -> Vec<RelativeR
             }
         })
         .collect();
-    rows.sort_by(|a, b| {
-        a.time_delta
-            .partial_cmp(&b.time_delta)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let gap_to_player = |row: &RelativeRow| row.time_delta.unwrap_or_default();
+    rows.sort_by(|a, b| gap_to_player(a).total_cmp(&gap_to_player(b)));
 
     let player_position = rows
         .iter()
@@ -533,11 +530,9 @@ pub fn relative_window(player_position: usize, len: usize, num_positions: usize)
 fn sorted_by_track_position(drivers: &[DriverInfo]) -> Vec<&DriverInfo> {
     let mut sorted: Vec<_> = drivers.iter().collect();
     sorted.sort_by(|a, b| {
-        b.lap.cmp(&a.lap).then(
-            b.lap_dist_pct
-                .partial_cmp(&a.lap_dist_pct)
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
+        b.lap
+            .cmp(&a.lap)
+            .then(b.lap_dist_pct.total_cmp(&a.lap_dist_pct))
     });
     sorted
 }
@@ -574,6 +569,9 @@ fn render_relative(state: &AppState, config: &RelativeOverlayConfig) -> impl Int
         .overflow_hidden()
         .child(ui::heading("RELATIVE", 16.0, LIGHT_GRAY).mb(px(8.0)))
         .children(minimap)
+        .when(rows.is_empty(), |card| {
+            card.child(text("Waiting for driver data", 12.0, GRAY))
+        })
         .children(
             rows.iter()
                 .map(|row| render_driver_row(row, player_idx, config, state)),
@@ -605,7 +603,11 @@ pub fn minimap_cars(
     mode: &MinimapMode,
 ) -> Vec<MinimapCar> {
     let sorted = sorted_by_track_position(drivers);
-    let leader_idx = sorted.first().map(|d| d.car_idx);
+    let leader_idx = drivers
+        .iter()
+        .find(|d| d.position == 1)
+        .or_else(|| sorted.iter().copied().find(|d| d.is_pace_car == 0))
+        .map(|d| d.car_idx);
     let player_pos = drivers
         .iter()
         .find(|d| d.car_idx == player_idx)
@@ -675,12 +677,22 @@ fn paint_minimap(
     }
 }
 
+/// The overall position text of a driver row. iRacing gives position 0 to a car that has no
+/// position yet, and to the pace car.
+fn position_text(position: i32) -> String {
+    if position > 0 {
+        format!("P{position}")
+    } else {
+        "-".to_string()
+    }
+}
+
 /// The time gap text of a driver row. The player row and rows without a gap are blank.
 pub fn time_gap_text(delta: Option<f32>, is_player: bool) -> String {
     match delta {
-        Some(d) if !is_player && d > 0.01 => format!("+{:.3}", d.abs()),
-        Some(d) if !is_player && d < -0.01 => format!("-{:.3}", d.abs()),
-        Some(_) if !is_player => "0.000".to_string(),
+        Some(d) if !is_player && d > 0.01 => format!("+{:.2}", d.abs()),
+        Some(d) if !is_player && d < -0.01 => format!("-{:.2}", d.abs()),
+        Some(_) if !is_player => "0.00".to_string(),
         _ => String::new(),
     }
 }
@@ -778,7 +790,7 @@ fn render_driver_row(
     .h(px(30.0))
     .child(cell(
         30.0,
-        ui::heading(format!("P{}", driver.position), 14.0, WHITE),
+        ui::heading(position_text(driver.position), 14.0, WHITE),
     ))
     .child(cell(
         35.0,
@@ -790,9 +802,8 @@ fn render_driver_row(
     .child(
         div()
             .flex_1()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .child(text(name, 10.0, name_color)),
+            .min_w_0()
+            .child(text(name, 10.0, name_color).truncate()),
     )
     .child(cell(
         50.0,
@@ -802,25 +813,16 @@ fn render_driver_row(
         45.0,
         text(driver.irating.to_string(), 12.0, Color::rgb(200, 200, 100)),
     ))
+    // A car on pit road has no laps since the last stop, so the two values use one column.
     .child(cell(
-        30.0,
-        ui::heading(
-            if driver.on_pit_road == 1 { "PIT" } else { "" },
-            12.0,
-            Color::rgb(255, 200, 50),
-        ),
-    ))
-    .child(cell(
-        25.0,
-        text(
-            if driver.laps_since_pit > 0 {
-                format!("L{}", driver.laps_since_pit)
-            } else {
-                String::new()
-            },
-            12.0,
-            GRAY,
-        ),
+        28.0,
+        if driver.on_pit_road == 1 {
+            ui::heading("PIT", 12.0, Color::rgb(255, 200, 50))
+        } else if driver.laps_since_pit > 0 {
+            text(format!("L{}", driver.laps_since_pit), 12.0, GRAY)
+        } else {
+            div()
+        },
     ))
     .child(cell(
         25.0,
@@ -837,13 +839,14 @@ fn render_driver_row(
     .child(cell(
         50.0,
         num(time_gap_text(row.time_delta, is_player), 12.0, time_color)
-            .font_weight(FontWeight::BOLD),
+            .font_weight(FontWeight::BOLD)
+            .whitespace_nowrap(),
     ))
 }
 
 fn render_pedal(state: &AppState, history_seconds: f32) -> impl IntoElement {
     let now = std::time::Instant::now();
-    // (age in seconds, throttle, brake, clutch) of each sample, oldest first.
+    // (age in seconds, throttle, brake, clutch) of each sample in the shown time, oldest first.
     let samples: Vec<(f32, f32, f32, f32)> = state
         .input_history
         .iter()
@@ -855,6 +858,7 @@ fn render_pedal(state: &AppState, history_seconds: f32) -> impl IntoElement {
                 s.clutch,
             )
         })
+        .filter(|(age, ..)| *age <= history_seconds)
         .collect();
     div().size_full().p(px(1.0)).child(
         ui::frame(
@@ -864,7 +868,7 @@ fn render_pedal(state: &AppState, history_seconds: f32) -> impl IntoElement {
         )
         .size_full()
         .child(
-            div().w_full().h(px(PEDAL_GRAPH_HEIGHT)).child(
+            div().size_full().child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, cx| {
@@ -909,9 +913,15 @@ fn paint_input_history(
     for i in 0..=4 {
         let y = bottom - height * i as f32 / 4.0;
         painter.line(pt(left, y), pt(right, y), 1.0, Color::gray(40));
+        // The top label is below its line, so that it stays in the graph.
+        let anchor = if i == 4 {
+            Anchor::LeftTop
+        } else {
+            Anchor::LeftBottom
+        };
         painter.text(
-            pt(left + 2.0, y - 6.0),
-            Anchor::LeftCenter,
+            pt(left + 2.0, y),
+            anchor,
             format!("{}%", i * 25),
             10.0,
             GRAY,
@@ -928,14 +938,14 @@ fn paint_input_history(
         return;
     }
     painter.text(
-        pt(left + 20.0, bottom - 10.0),
+        pt(left + 30.0, bottom),
         Anchor::LeftBottom,
-        format!("{history_seconds:.0}s ago"),
+        format!("{history_seconds:.0} s ago"),
         10.0,
         GRAY,
     );
     painter.text(
-        pt(right - 5.0, bottom - 10.0),
+        pt(right - 5.0, bottom),
         Anchor::RightBottom,
         "now",
         10.0,
@@ -958,23 +968,23 @@ fn paint_input_history(
     painter.polyline(&line(|s| s.2), 2.0, BRAKE_COLOR);
     painter.polyline(&line(|s| s.3), 2.0, CLUTCH_COLOR);
 
-    let legend_y = top + 10.0;
+    let legend_y = top + 2.0;
     painter.text(
-        pt(left + 10.0, legend_y),
+        pt(left + 40.0, legend_y),
         Anchor::LeftTop,
         "Throttle",
         11.0,
         THROTTLE_COLOR,
     );
     painter.text(
-        pt(left + 70.0, legend_y),
+        pt(left + 100.0, legend_y),
         Anchor::LeftTop,
         "Brake",
         11.0,
         BRAKE_COLOR,
     );
     painter.text(
-        pt(left + 120.0, legend_y),
+        pt(left + 145.0, legend_y),
         Anchor::LeftTop,
         "Clutch",
         11.0,
@@ -996,24 +1006,23 @@ fn render_radar(target: Option<RadarTarget>, config: &RadarOverlayConfig) -> Any
                 12.0,
             )
             .size_full()
+            .flex()
+            .justify_center()
             .child(
-                div()
-                    .w(px(RADAR_STRIP_SIZE.0))
-                    .h(px(RADAR_STRIP_SIZE.1))
-                    .child(
-                        canvas(
-                            |_, _, _| {},
-                            move |bounds, _, window, cx| {
-                                paint_radar_strip(
-                                    &mut Painter::new(window, cx),
-                                    edges(bounds),
-                                    target,
-                                    range_m,
-                                )
-                            },
-                        )
-                        .size_full(),
-                    ),
+                div().w(px(RADAR_STRIP_WIDTH)).h_full().child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            paint_radar_strip(
+                                &mut Painter::new(window, cx),
+                                edges(bounds),
+                                target,
+                                range_m,
+                            )
+                        },
+                    )
+                    .size_full(),
+                ),
             ),
         )
         .into_any_element()
@@ -1211,16 +1220,59 @@ mod tests {
     }
 
     #[test]
-    fn laps_remaining_text_shows_laps_down() {
-        assert_eq!(laps_remaining_text(12.345, 30, 0), "12.35 / 30");
-        assert_eq!(laps_remaining_text(12.345, 30, 2), "12.35 / 30 (-2)");
+    fn laps_remaining_title_shows_laps_down() {
+        assert_eq!(laps_remaining_title(0), "LAPS REMAINING");
+        assert_eq!(laps_remaining_title(1), "LAPS REMAINING (1 LAP DOWN)");
+        assert_eq!(laps_remaining_title(2), "LAPS REMAINING (2 LAPS DOWN)");
+    }
+
+    #[test]
+    fn position_text_is_a_dash_without_a_position() {
+        assert_eq!(position_text(12), "P12");
+        assert_eq!(position_text(0), "-");
+    }
+
+    #[test]
+    fn minimap_leader_is_first_in_the_race_and_not_the_pace_car() {
+        let mut pace_car =
+            DriverInfo::new(9, "Pace Car", "0", "", 0).with_track_position(0, 20, 0.9);
+        pace_car.is_pace_car = 1;
+        let ahead = DriverInfo::new(1, "Ahead", "1", "", 0).with_track_position(2, 12, 0.5);
+        let first = DriverInfo::new(2, "First", "2", "", 0).with_track_position(1, 12, 0.4);
+        let player = DriverInfo::new(3, "Player", "3", "", 0).with_track_position(3, 11, 0.4);
+        let leader_position = |drivers: &[DriverInfo]| {
+            minimap_cars(drivers, 3, &MinimapMode::Absolute)
+                .into_iter()
+                .find(|car| car.role == MinimapRole::Leader)
+                .map(|car| car.position + 0.5)
+        };
+
+        let cars = [pace_car.clone(), ahead.clone(), first, player.clone()];
+        assert_eq!(leader_position(&cars), Some(0.4));
+        // Before iRacing gives the positions, the leader is the car that drove farthest.
+        let no_positions = [pace_car, ahead, player].map(|car| DriverInfo { position: 0, ..car });
+        assert_eq!(leader_position(&no_positions), Some(0.5));
+    }
+
+    #[test]
+    fn a_spectator_sees_no_more_cars_than_the_setting() {
+        let mut state = AppState::new();
+        state.latest_frame.player_car_idx = 99;
+        state.latest_frame.drivers = (0..20)
+            .map(|i| DriverInfo::new(i, "", "", "", 0).with_track_position(i + 1, 40 - i, 0.5))
+            .collect();
+        let shown: Vec<_> = relative_rows(&state, 7)
+            .iter()
+            .map(|row| row.driver.car_idx)
+            .collect();
+        assert_eq!(shown, [0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
     fn time_gap_text_formats_each_case() {
-        assert_eq!(time_gap_text(Some(1.23456), false), "+1.235");
-        assert_eq!(time_gap_text(Some(-0.5), false), "-0.500");
-        assert_eq!(time_gap_text(Some(0.001), false), "0.000");
+        assert_eq!(time_gap_text(Some(1.23456), false), "+1.23");
+        assert_eq!(time_gap_text(Some(-0.5), false), "-0.50");
+        assert_eq!(time_gap_text(Some(0.001), false), "0.00");
         assert_eq!(time_gap_text(Some(1.0), true), "");
         assert_eq!(time_gap_text(None, false), "");
     }

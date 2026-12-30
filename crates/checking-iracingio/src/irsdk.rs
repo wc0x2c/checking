@@ -1,20 +1,42 @@
-#![cfg(windows)]
+//! Reads the layout of the iRacing shared memory (`irsdk_header` of the iRacing SDK).
+//!
+//! iRacing writes to the memory while this code reads it, and a different program can make memory
+//! with the same name. Thus each offset and size from the memory is checked before use.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
+use deku::ctx::Endian;
 use deku::prelude::*;
-use std::ffi::CString;
-use std::slice;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Memory::{
-    FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingA, UnmapViewOfFile,
-};
-use windows::core::PCSTR;
+use std::collections::HashMap;
 
-const IRSDK_MEMMAPFILENAME: &str = "Local\\IRSDKMemMapFileName";
-const IRSDK_MAX_BUFS: usize = 4;
-const IRSDK_MAX_STRING: usize = 32;
+const HEADER_BYTES: usize = 112;
+const VARIABLE_HEADER_BYTES: usize = 144;
+/// Bit 0 of the status is `irsdk_stConnected`.
+const STATUS_CONNECTED: i32 = 1;
+/// `irsdk_MAX_VARS` of the iRacing SDK.
+const MAX_VARIABLES: u32 = 4096;
+const MAX_ROW_BYTES: u32 = 1 << 20;
+const MAX_SESSION_INFO_BYTES: u32 = 16 << 20;
+/// The number of times to copy a row before [`IrSdkClient::read_new_row`] gives up. A copy fails
+/// only if iRacing writes to the same buffer at the same time.
+const ROW_READ_ATTEMPTS: usize = 3;
 
-// iRacing SDK header (irsdk_header).
+// `irsdk_VarType`
+const TYPE_BOOL: i32 = 1;
+const TYPE_INT: i32 = 2;
+const TYPE_BITFIELD: i32 = 3;
+const TYPE_FLOAT: i32 = 4;
+const TYPE_DOUBLE: i32 = 5;
+
+/// Memory that iRacing writes to.
+pub trait SharedMemory {
+    /// Copies the bytes at `offset`. Returns an error if they are not fully in the memory.
+    fn read(&self, offset: usize, length: usize) -> Result<Vec<u8>>;
+}
+
+/// `irsdk_header`
+///
+/// The SDK uses signed integers. The offsets and sizes are unsigned here, so a negative value is a
+/// large value that the range checks reject.
 #[derive(Debug, Clone, DekuRead)]
 #[deku(endian = "little")]
 struct Header {
@@ -22,353 +44,511 @@ struct Header {
     status: i32,
     _tick_rate: i32,
     session_info_update: i32,
-    session_info_len: i32,
-    session_info_offset: i32,
-    num_vars: i32,
-    var_header_offset: i32,
-    num_buf: i32,
-    buf_len: i32,
-    #[deku(count = "2")]
-    _pad1: Vec<i32>,
-    #[deku(count = "IRSDK_MAX_BUFS")]
-    var_buf: Vec<VarBuf>,
+    session_info_bytes: u32,
+    session_info_offset: u32,
+    variable_count: u32,
+    variables_offset: u32,
+    row_buffer_count: u32,
+    row_bytes: u32,
+    _padding: [i32; 2],
+    row_buffers: [RowBuffer; 4],
 }
 
-#[derive(Debug, Clone, DekuRead)]
-#[deku(ctx = "endian: deku::ctx::Endian", endian = "endian")]
-struct VarBuf {
+/// `irsdk_varBuf`
+#[derive(Debug, Clone, Copy, DekuRead)]
+#[deku(ctx = "endian: Endian", endian = "endian")]
+struct RowBuffer {
     tick_count: i32,
-    buf_offset: i32,
-    #[deku(count = "2")]
-    _pad: Vec<i32>,
+    offset: u32,
+    _padding: [i32; 2],
 }
 
-#[derive(Debug, Clone, DekuRead)]
+/// `irsdk_varHeader`
+#[derive(Debug, DekuRead)]
 #[deku(endian = "little")]
-struct VarHeader {
-    var_type: i32,      // offset 0, 4 bytes
-    offset: i32,        // offset 4, 4 bytes
-    count: i32,         // offset 8, 4 bytes
-    _count_as_time: u8, // offset 12, 1 byte (bool in C)
-    #[deku(count = "3")]
-    _pad: Vec<u8>, // offset 13, 3 bytes padding
-    #[deku(count = "IRSDK_MAX_STRING")]
-    name: Vec<u8>, // offset 16, 32 bytes
-    #[deku(count = "64")]
-    _desc: Vec<u8>, // offset 48, 64 bytes
-    #[deku(count = "IRSDK_MAX_STRING")]
-    _unit: Vec<u8>, // offset 112, 32 bytes
+struct VariableHeader {
+    type_code: i32,
+    /// The position in the row.
+    offset: u32,
+    count: u32,
+    _count_as_time: u8,
+    _padding: [u8; 3],
+    /// Has zero padding.
+    name: [u8; 32],
+    _description: [u8; 64],
+    _unit: [u8; 32],
 }
 
-// Variable types (irsdk_VarType).
-#[allow(dead_code)]
-const IRSDK_CHAR: i32 = 0;
-#[allow(dead_code)]
-const IRSDK_BOOL: i32 = 1;
-const IRSDK_INT: i32 = 2;
-#[allow(dead_code)]
-const IRSDK_BITFIELD: i32 = 3;
-const IRSDK_FLOAT: i32 = 4;
-const IRSDK_DOUBLE: i32 = 5;
-
-pub struct IrSdkClient {
-    file_mapping: HANDLE,
-    shared_mem: MEMORY_MAPPED_VIEW_ADDRESS,
+/// The position and the type of a variable in a row.
+#[derive(Debug, Clone, Copy)]
+struct Variable {
+    type_code: i32,
+    offset: usize,
+    count: usize,
 }
 
-impl IrSdkClient {
-    pub fn new() -> Result<Self> {
-        unsafe {
-            let name = CString::new(IRSDK_MEMMAPFILENAME)?;
-            let file_mapping = OpenFileMappingA(
-                FILE_MAP_READ.0,
-                false,
-                PCSTR::from_raw(name.as_ptr() as *const u8),
-            )
-            .context("Cannot open the iRacing shared memory. Make sure that iRacing runs.")?;
+/// The values of the header that tell if the list of variables can be different.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    session_info_update: i32,
+    variable_count: u32,
+    variables_offset: u32,
+    row_bytes: u32,
+}
 
-            let shared_mem = MapViewOfFile(file_mapping, FILE_MAP_READ, 0, 0, 0);
-            if shared_mem.Value.is_null() {
-                CloseHandle(file_mapping).ok();
-                return Err(anyhow!("Cannot map the iRacing shared memory"));
-            }
+pub struct IrSdkClient<M> {
+    memory: M,
+    /// The list of variables. It is read again only when its key changes, because it has about 300
+    /// entries and each row needs about 60 of them.
+    layout: Option<(LayoutKey, HashMap<String, Variable>)>,
+    last_tick: Option<i32>,
+}
 
-            Ok(Self {
-                file_mapping,
-                shared_mem,
-            })
+impl<M: SharedMemory> IrSdkClient<M> {
+    pub fn new(memory: M) -> Self {
+        Self {
+            memory,
+            layout: None,
+            last_tick: None,
         }
     }
 
     pub fn is_connected(&self) -> bool {
-        unsafe {
-            let header = self.read_header();
-            header.status == 1
-        }
+        self.header()
+            .is_ok_and(|header| header.status & STATUS_CONNECTED != 0)
     }
 
-    /// Returns the session info update counter. iRacing increments it when the
-    /// session info changes.
-    pub fn get_session_info_update(&self) -> i32 {
-        unsafe {
-            let header = self.read_header();
-            header.session_info_update
-        }
+    /// Returns a counter that iRacing increments when the session info changes.
+    pub fn session_info_update(&self) -> Result<i32> {
+        Ok(self.header()?.session_info_update)
     }
 
-    pub fn get_session_info(&self) -> Result<String> {
-        unsafe {
-            let header = self.read_header();
+    /// Returns the session info, which is a YAML document.
+    pub fn session_info(&self) -> Result<String> {
+        let header = self.header()?;
+        ensure!(
+            header.session_info_bytes <= MAX_SESSION_INFO_BYTES,
+            "The iRacing session info has {} bytes, and the limit is {MAX_SESSION_INFO_BYTES}",
+            header.session_info_bytes
+        );
+        let text = self
+            .memory
+            .read(
+                header.session_info_offset as usize,
+                header.session_info_bytes as usize,
+            )
+            .context("Cannot read the iRacing session info")?;
+        Ok(decode_text(&text))
+    }
 
-            let session_info_offset = header.session_info_offset as usize;
-            let session_info_len = header.session_info_len as usize;
-
-            if session_info_len == 0 {
-                return Err(anyhow!("No session info available"));
+    /// Returns the newest row, or `None` if iRacing did not write a row since the last call.
+    pub fn read_new_row(&mut self) -> Result<Option<Row<'_>>> {
+        for _ in 0..ROW_READ_ATTEMPTS {
+            let header = self.header()?;
+            let (index, buffer) = newest_buffer(&header)?;
+            if self.last_tick == Some(buffer.tick_count) {
+                return Ok(None);
             }
-
-            let data_ptr = (self.shared_mem.Value as *const u8).add(session_info_offset);
-            let data = slice::from_raw_parts(data_ptr, session_info_len);
-
-            // iRacing sometimes writes UTF-8 that is not valid, so use from_utf8_lossy.
-            let yaml = String::from_utf8_lossy(data)
-                .trim_end_matches('\0')
-                .to_string();
-
-            Ok(yaml)
-        }
-    }
-
-    unsafe fn read_header(&self) -> Header {
-        // The header is 112 bytes: 10 i32s, 2 padding i32s and 4 VarBufs of 4 i32s.
-        // This reads 4 more bytes (11 i32s). Deku reads only the first 112.
-        let header_size = 11 * 4 + 2 * 4 + IRSDK_MAX_BUFS * 4 * 4;
-        // SAFETY: The caller makes sure that the shared memory is mapped. The mapping is larger
-        // than the header.
-        let data =
-            unsafe { slice::from_raw_parts(self.shared_mem.Value as *const u8, header_size) };
-        let (_, header) = Header::from_bytes((data, 0)).expect("cannot parse the iRacing header");
-        header
-    }
-
-    pub fn get_latest_data(&self) -> Result<Vec<u8>> {
-        unsafe {
-            let header = self.read_header();
-
-            if header.status != 1 {
-                return Err(anyhow!("iRacing not connected"));
+            ensure!(
+                header.row_bytes <= MAX_ROW_BYTES,
+                "An iRacing telemetry row has {} bytes, and the limit is {MAX_ROW_BYTES}",
+                header.row_bytes
+            );
+            let bytes = self
+                .memory
+                .read(buffer.offset as usize, header.row_bytes as usize)
+                .context("Cannot read the iRacing telemetry")?;
+            // iRacing changes the tick count when it writes to the buffer, so a different value
+            // means that the copy can contain two rows.
+            if self.header()?.row_buffers[index].tick_count != buffer.tick_count {
+                continue;
             }
-
-            // Read the second most recent buffer. iRacing can still write to the most
-            // recent buffer, so its data can be incomplete.
-            let mut buffers: Vec<(usize, i32)> = (0..header.num_buf as usize)
-                .map(|i| (i, header.var_buf[i].tick_count))
-                .collect();
-
-            buffers.sort_by_key(|&(_, tick)| std::cmp::Reverse(tick));
-
-            let latest_buf_idx = if buffers.len() > 1 {
-                buffers[1].0
-            } else {
-                buffers[0].0
+            self.update_layout(&header)?;
+            self.last_tick = Some(buffer.tick_count);
+            let Some((_, variables)) = &self.layout else {
+                return Ok(None);
             };
+            return Ok(Some(Row { variables, bytes }));
+        }
+        Ok(None)
+    }
 
-            let buf = &header.var_buf[latest_buf_idx];
-            let buf_offset = buf.buf_offset as usize;
-            let buf_len = header.buf_len as usize;
+    fn header(&self) -> Result<Header> {
+        let bytes = self
+            .memory
+            .read(0, HEADER_BYTES)
+            .context("Cannot read the iRacing header")?;
+        let (_, header) = Header::from_bytes((&bytes, 0))?;
+        Ok(header)
+    }
 
-            let data_ptr = (self.shared_mem.Value as *const u8).add(buf_offset);
-            let data = slice::from_raw_parts(data_ptr, buf_len);
+    fn update_layout(&mut self, header: &Header) -> Result<()> {
+        let key = LayoutKey {
+            session_info_update: header.session_info_update,
+            variable_count: header.variable_count,
+            variables_offset: header.variables_offset,
+            row_bytes: header.row_bytes,
+        };
+        if self.layout.as_ref().is_some_and(|(k, _)| *k == key) {
+            return Ok(());
+        }
+        ensure!(
+            header.variable_count <= MAX_VARIABLES,
+            "iRacing has {} telemetry variables, and the limit is {MAX_VARIABLES}",
+            header.variable_count
+        );
+        let bytes = self
+            .memory
+            .read(
+                header.variables_offset as usize,
+                header.variable_count as usize * VARIABLE_HEADER_BYTES,
+            )
+            .context("Cannot read the list of iRacing variables")?;
+        let variables = bytes
+            .as_chunks::<VARIABLE_HEADER_BYTES>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let (_, variable) = VariableHeader::from_bytes((chunk, 0))?;
+                Ok((
+                    decode_text(&variable.name),
+                    Variable {
+                        type_code: variable.type_code,
+                        offset: variable.offset as usize,
+                        count: variable.count as usize,
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        self.layout = Some((key, variables));
+        Ok(())
+    }
+}
 
-            Ok(data.to_vec())
+fn newest_buffer(header: &Header) -> Result<(usize, RowBuffer)> {
+    header
+        .row_buffers
+        .iter()
+        .copied()
+        .enumerate()
+        .take(header.row_buffer_count as usize)
+        .max_by_key(|(_, buffer)| buffer.tick_count)
+        .ok_or_else(|| anyhow!("iRacing has no telemetry buffers"))
+}
+
+/// Reads text up to the first zero byte. iRacing writes UTF-8 or Windows-1252.
+fn decode_text(bytes: &[u8]) -> String {
+    let text = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+    match str::from_utf8(text) {
+        Ok(text) => text.to_owned(),
+        // YAML does not permit the control characters that the bytes 0x80 to 0x9F become.
+        Err(_) => text
+            .iter()
+            .map(|&byte| match byte {
+                0x80..=0x9F => char::REPLACEMENT_CHARACTER,
+                _ => char::from(byte),
+            })
+            .collect(),
+    }
+}
+
+/// The values of one telemetry tick. A method returns `None` if the car or the session does not
+/// have the variable, or if the variable has a different type.
+pub struct Row<'a> {
+    variables: &'a HashMap<String, Variable>,
+    bytes: Vec<u8>,
+}
+
+impl Row<'_> {
+    pub fn f32(&self, name: &str) -> Option<f32> {
+        self.f32_array(name)?.first().copied()
+    }
+
+    pub fn f64(&self, name: &str) -> Option<f64> {
+        let variable = self.variable(name, &[TYPE_DOUBLE])?;
+        let bytes = self.bytes.get(variable.offset..)?.first_chunk()?;
+        Some(f64::from_le_bytes(*bytes))
+    }
+
+    /// Reads an integer, a bitfield or a bool. A bool is 0 or 1.
+    pub fn i32(&self, name: &str) -> Option<i32> {
+        self.i32_array(name)?.first().copied()
+    }
+
+    pub fn f32_array(&self, name: &str) -> Option<Vec<f32>> {
+        let variable = self.variable(name, &[TYPE_FLOAT])?;
+        let values = self.values::<4>(variable)?;
+        Some(values.map(f32::from_le_bytes).collect())
+    }
+
+    /// Reads integers, bitfields or bools. A bool is 0 or 1.
+    pub fn i32_array(&self, name: &str) -> Option<Vec<i32>> {
+        let variable = self.variable(name, &[TYPE_INT, TYPE_BITFIELD, TYPE_BOOL])?;
+        if variable.type_code == TYPE_BOOL {
+            let values = self.values::<1>(variable)?;
+            return Some(values.map(|[byte]| i32::from(byte != 0)).collect());
+        }
+        let values = self.values::<4>(variable)?;
+        Some(values.map(i32::from_le_bytes).collect())
+    }
+
+    fn variable(&self, name: &str, type_codes: &[i32]) -> Option<Variable> {
+        self.variables
+            .get(name)
+            .copied()
+            .filter(|variable| type_codes.contains(&variable.type_code))
+    }
+
+    /// Returns `None` if the variable is not fully in the row.
+    fn values<const N: usize>(
+        &self,
+        variable: Variable,
+    ) -> Option<impl Iterator<Item = [u8; N]> + '_> {
+        let length = variable.count.checked_mul(N)?;
+        let end = variable.offset.checked_add(length)?;
+        let bytes = self.bytes.get(variable.offset..end)?;
+        Some(bytes.as_chunks().0.iter().copied())
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A value to put in a [`FakeMemory`].
+    pub enum Value {
+        Bools(Vec<bool>),
+        Ints(Vec<i32>),
+        Bits(u32),
+        Floats(Vec<f32>),
+        Double(f64),
+    }
+
+    impl Value {
+        fn type_code(&self) -> i32 {
+            match self {
+                Self::Bools(_) => TYPE_BOOL,
+                Self::Ints(_) => TYPE_INT,
+                Self::Bits(_) => TYPE_BITFIELD,
+                Self::Floats(_) => TYPE_FLOAT,
+                Self::Double(_) => TYPE_DOUBLE,
+            }
+        }
+
+        fn count(&self) -> usize {
+            match self {
+                Self::Bools(values) => values.len(),
+                Self::Ints(values) => values.len(),
+                Self::Floats(values) => values.len(),
+                Self::Bits(_) | Self::Double(_) => 1,
+            }
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            match self {
+                Self::Bools(values) => values.iter().map(|&value| u8::from(value)).collect(),
+                Self::Ints(values) => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                Self::Bits(value) => value.to_le_bytes().to_vec(),
+                Self::Floats(values) => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                Self::Double(value) => value.to_le_bytes().to_vec(),
+            }
         }
     }
 
-    fn find_var(&self, name: &str) -> Result<VarHeader> {
-        unsafe {
-            let header = self.read_header();
-            let var_header_offset = header.var_header_offset as usize;
-            let num_vars = header.num_vars as usize;
+    pub const VARIABLE_COUNT_AT: usize = 24;
+    pub const ROW_BYTES_AT: usize = 36;
 
-            // 4 + 4 + 4 + 1 + 3 + 32 + 64 + 32 bytes. See VarHeader.
-            const VAR_HEADER_SIZE: usize = 144;
+    /// Memory with one row. The row has a byte that is not zero after each variable, so that a read
+    /// of too many bytes gives an incorrect value.
+    pub struct FakeMemory {
+        pub bytes: RefCell<Vec<u8>>,
+    }
 
-            for i in 0..num_vars {
-                let var_offset = var_header_offset + (i * VAR_HEADER_SIZE);
-                let var_data = slice::from_raw_parts(
-                    (self.shared_mem.Value as *const u8).add(var_offset),
-                    VAR_HEADER_SIZE,
-                );
-
-                let (_, var) = VarHeader::from_bytes((var_data, 0))
-                    .map_err(|e| anyhow!("Cannot parse VarHeader: {}", e))?;
-
-                let var_name = std::str::from_utf8(&var.name)
-                    .unwrap_or("")
-                    .trim_end_matches('\0');
-
-                if var_name == name {
-                    return Ok(var);
+    impl FakeMemory {
+        pub fn new(session_info: &[u8], values: &[(&str, Value)]) -> Self {
+            let mut row = Vec::new();
+            let mut variables = Vec::new();
+            for (name, value) in values {
+                for number in [value.type_code(), row.len() as i32, value.count() as i32] {
+                    variables.extend(number.to_le_bytes());
                 }
+                variables.extend([0; 4]);
+                let mut name = name.as_bytes().to_vec();
+                name.resize(32, 0);
+                variables.extend(name);
+                variables.extend([0; 96]);
+                row.extend(value.bytes());
+                row.push(0xFF);
             }
-
-            Err(anyhow!("Variable '{}' not found", name))
-        }
-    }
-
-    pub fn get_var_f32(&self, name: &str, data: &[u8]) -> Result<f32> {
-        let var = self.find_var(name)?;
-
-        if var.var_type != IRSDK_FLOAT {
-            return Err(anyhow!(
-                "Variable '{}' is not a float (type={})",
-                name,
-                var.var_type
-            ));
-        }
-
-        let offset = var.offset as usize;
-        if offset + 4 > data.len() {
-            return Err(anyhow!("Data buffer too small for variable '{}'", name));
-        }
-
-        unsafe {
-            let ptr = data.as_ptr().add(offset) as *const f32;
-            Ok(ptr.read_unaligned())
-        }
-    }
-
-    pub fn get_var_f64(&self, name: &str, data: &[u8]) -> Result<f64> {
-        let var = self.find_var(name)?;
-
-        if var.var_type != IRSDK_DOUBLE {
-            return Err(anyhow!(
-                "Variable '{}' is not a double (type={})",
-                name,
-                var.var_type
-            ));
-        }
-
-        let offset = var.offset as usize;
-        if offset + 8 > data.len() {
-            return Err(anyhow!("Data buffer too small for variable '{}'", name));
-        }
-
-        unsafe {
-            let ptr = data.as_ptr().add(offset) as *const f64;
-            Ok(ptr.read_unaligned())
-        }
-    }
-
-    pub fn get_var_i32(&self, name: &str, data: &[u8]) -> Result<i32> {
-        let var = self.find_var(name)?;
-
-        if var.var_type != IRSDK_INT && var.var_type != IRSDK_BOOL {
-            return Err(anyhow!(
-                "Variable '{}' is not an int (type={})",
-                name,
-                var.var_type
-            ));
-        }
-
-        let offset = var.offset as usize;
-        if offset + 4 > data.len() {
-            return Err(anyhow!("Data buffer too small for variable '{}'", name));
-        }
-
-        unsafe {
-            let ptr = data.as_ptr().add(offset) as *const i32;
-            Ok(ptr.read_unaligned())
-        }
-    }
-
-    pub fn get_var_u32(&self, name: &str, data: &[u8]) -> Result<u32> {
-        let var = self.find_var(name)?;
-
-        let offset = var.offset as usize;
-        if offset + 4 > data.len() {
-            return Err(anyhow!("Data buffer too small for variable '{}'", name));
-        }
-
-        unsafe {
-            let ptr = data.as_ptr().add(offset) as *const u32;
-            Ok(ptr.read_unaligned())
-        }
-    }
-
-    pub fn get_var_f32_array(&self, name: &str, data: &[u8]) -> Result<Vec<f32>> {
-        let var = self.find_var(name)?;
-
-        if var.var_type != IRSDK_FLOAT {
-            return Err(anyhow!(
-                "Variable '{}' is not a float array (type={})",
-                name,
-                var.var_type
-            ));
-        }
-
-        let offset = var.offset as usize;
-        let count = var.count as usize;
-        let size = count * 4;
-
-        if offset + size > data.len() {
-            return Err(anyhow!("Data buffer too small for variable '{}'", name));
-        }
-
-        let mut result = Vec::with_capacity(count);
-        unsafe {
-            for i in 0..count {
-                let ptr = data.as_ptr().add(offset + i * 4) as *const f32;
-                result.push(ptr.read_unaligned());
+            let session_info_at = HEADER_BYTES + variables.len();
+            let row_at = session_info_at + session_info.len();
+            let header = [
+                2,
+                STATUS_CONNECTED,
+                60,
+                1,
+                session_info.len() as i32,
+                session_info_at as i32,
+                values.len() as i32,
+                HEADER_BYTES as i32,
+                1,
+                row.len() as i32,
+                0,
+                0,
+                1,
+                row_at as i32,
+            ];
+            let mut bytes: Vec<u8> = header.iter().flat_map(|v: &i32| v.to_le_bytes()).collect();
+            bytes.resize(HEADER_BYTES, 0);
+            bytes.extend(variables);
+            bytes.extend(session_info);
+            bytes.extend(row);
+            Self {
+                bytes: RefCell::new(bytes),
             }
         }
 
-        Ok(result)
+        pub fn set_header(&self, at: usize, value: i32) {
+            self.bytes.borrow_mut()[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
     }
 
-    pub fn get_var_i32_array(&self, name: &str, data: &[u8]) -> Result<Vec<i32>> {
-        let var = self.find_var(name)?;
-
-        if var.var_type != IRSDK_INT {
-            return Err(anyhow!(
-                "Variable '{}' is not an int array (type={})",
-                name,
-                var.var_type
-            ));
-        }
-
-        let offset = var.offset as usize;
-        let count = var.count as usize;
-        let size = count * 4;
-
-        if offset + size > data.len() {
-            return Err(anyhow!("Data buffer too small for variable '{}'", name));
-        }
-
-        let mut result = Vec::with_capacity(count);
-        unsafe {
-            for i in 0..count {
-                let ptr = data.as_ptr().add(offset + i * 4) as *const i32;
-                result.push(ptr.read_unaligned());
-            }
-        }
-
-        Ok(result)
-    }
-}
-
-impl Drop for IrSdkClient {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.shared_mem.Value.is_null() {
-                UnmapViewOfFile(self.shared_mem).ok();
-            }
-            if !self.file_mapping.is_invalid() {
-                CloseHandle(self.file_mapping).ok();
-            }
+    impl SharedMemory for &FakeMemory {
+        fn read(&self, offset: usize, length: usize) -> Result<Vec<u8>> {
+            let bytes = self.bytes.borrow();
+            let end = offset.checked_add(length).context("out of range")?;
+            Ok(bytes.get(offset..end).context("out of range")?.to_vec())
         }
     }
 }
 
-unsafe impl Send for IrSdkClient {}
-unsafe impl Sync for IrSdkClient {}
+#[cfg(test)]
+mod tests {
+    use super::testing::{FakeMemory, ROW_BYTES_AT, VARIABLE_COUNT_AT, Value};
+    use super::*;
+    use std::cell::Cell;
+
+    const STATUS_AT: usize = 4;
+    const ROW_BUFFER_COUNT_AT: usize = 32;
+    const TICK_AT: usize = 48;
+    const ROW_OFFSET_AT: usize = 52;
+
+    #[test]
+    fn a_row_gives_each_type() {
+        let memory = FakeMemory::new(
+            b"",
+            &[
+                ("OnPitRoad", Value::Bools(vec![false])),
+                ("CarIdxOnPitRoad", Value::Bools(vec![false, true])),
+                ("CarIdxLap", Value::Ints(vec![3, -1])),
+                ("SessionFlags", Value::Bits(0x8000_0004)),
+                ("CarIdxLapDistPct", Value::Floats(vec![0.25, -1.0])),
+                ("SessionTime", Value::Double(12.5)),
+            ],
+        );
+        let mut client = IrSdkClient::new(&memory);
+        let row = client.read_new_row().unwrap().unwrap();
+        assert_eq!(row.i32("OnPitRoad"), Some(0));
+        assert_eq!(row.i32_array("CarIdxOnPitRoad"), Some(vec![0, 1]));
+        assert_eq!(row.i32_array("CarIdxLap"), Some(vec![3, -1]));
+        assert_eq!(row.i32("SessionFlags"), Some(0x8000_0004_u32 as i32));
+        assert_eq!(row.f32_array("CarIdxLapDistPct"), Some(vec![0.25, -1.0]));
+        assert_eq!(row.f64("SessionTime"), Some(12.5));
+        // A missing variable, and a variable with a different type.
+        assert_eq!(row.i32("Gear"), None);
+        assert_eq!(row.f32("SessionTime"), None);
+    }
+
+    #[test]
+    fn a_row_is_read_one_time() {
+        let memory = FakeMemory::new(b"", &[("Gear", Value::Ints(vec![4]))]);
+        let mut client = IrSdkClient::new(&memory);
+        assert!(client.read_new_row().unwrap().is_some());
+        assert!(client.read_new_row().unwrap().is_none());
+        memory.set_header(TICK_AT, 2);
+        assert!(client.read_new_row().unwrap().is_some());
+    }
+
+    /// Changes the tick count after each read of a row, as if iRacing wrote to the buffer.
+    struct BusyMemory<'a> {
+        memory: &'a FakeMemory,
+        row_offset: usize,
+        tick: Cell<i32>,
+    }
+
+    impl SharedMemory for BusyMemory<'_> {
+        fn read(&self, offset: usize, length: usize) -> Result<Vec<u8>> {
+            let bytes = self.memory.read(offset, length);
+            if offset == self.row_offset {
+                self.tick.set(self.tick.get() + 1);
+                self.memory.set_header(TICK_AT, self.tick.get());
+            }
+            bytes
+        }
+    }
+
+    #[test]
+    fn a_row_that_changes_during_the_copy_is_not_used() {
+        let memory = FakeMemory::new(b"", &[("Gear", Value::Ints(vec![4]))]);
+        let row_offset = u32::from_le_bytes(
+            *memory.bytes.borrow()[ROW_OFFSET_AT..]
+                .first_chunk()
+                .unwrap(),
+        ) as usize;
+        let mut client = IrSdkClient::new(BusyMemory {
+            memory: &memory,
+            row_offset,
+            tick: Cell::new(1),
+        });
+        assert!(client.read_new_row().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_corrupt_header_gives_an_error() {
+        for (at, value) in [
+            (VARIABLE_COUNT_AT, i32::MAX),
+            (VARIABLE_COUNT_AT, 100),
+            (ROW_BYTES_AT, -1),
+            (ROW_BYTES_AT, 4096),
+            (ROW_BUFFER_COUNT_AT, 0),
+            (ROW_OFFSET_AT, -1),
+        ] {
+            let memory = FakeMemory::new(b"", &[("Gear", Value::Ints(vec![4]))]);
+            memory.set_header(at, value);
+            let mut client = IrSdkClient::new(&memory);
+            assert!(client.read_new_row().is_err(), "{at} {value}");
+        }
+    }
+
+    #[test]
+    fn a_variable_outside_the_row_has_no_value() {
+        let memory = FakeMemory::new(b"", &[("CarIdxLap", Value::Ints(vec![1, 2]))]);
+        memory.set_header(ROW_BYTES_AT, 7);
+        let mut client = IrSdkClient::new(&memory);
+        let row = client.read_new_row().unwrap().unwrap();
+        assert_eq!(row.i32_array("CarIdxLap"), None);
+    }
+
+    #[test]
+    fn the_connected_bit_gives_the_connection() {
+        let memory = FakeMemory::new(b"", &[]);
+        let client = IrSdkClient::new(&memory);
+        for (status, connected) in [(0, false), (1, true), (2, false), (3, true)] {
+            memory.set_header(STATUS_AT, status);
+            assert_eq!(client.is_connected(), connected, "{status}");
+        }
+    }
+
+    #[test]
+    fn session_info_ends_at_the_first_zero_and_can_be_windows_1252() {
+        for (bytes, expected) in [
+            (&b"new\0 old text"[..], "new"),
+            ("Jos\u{e9}".as_bytes(), "Jos\u{e9}"),
+            (b"Jos\xE9 \x80", "Jos\u{e9} \u{FFFD}"),
+        ] {
+            let memory = FakeMemory::new(bytes, &[]);
+            assert_eq!(IrSdkClient::new(&memory).session_info().unwrap(), expected);
+        }
+    }
+}

@@ -21,6 +21,28 @@ pub const MAX_CAR_LENGTH_M: f32 = 7.0;
 /// Number of recent samples to keep for each car class. The median of these is the car length.
 const CAR_LENGTH_SAMPLES: usize = 5;
 
+/// Number of recent green laps to keep. The median of these is the lap time.
+const LAP_TIME_SAMPLES: usize = 5;
+
+/// The largest lap distance fraction at which a lap still counts as a full lap, if the app did not
+/// see the car cross the line.
+const LAP_START_MAX_PCT: f32 = 0.01;
+
+/// A car that goes back by more than this fraction of the lap in one frame was moved by iRacing.
+const MAX_REVERSE_PCT: f32 = 0.01;
+
+/// An increase of the fuel by more than this in one frame is a refuel, also outside the pits.
+const MIN_FUEL_JUMP_LITERS: f32 = 1.0;
+
+/// A decrease of the session time by more than this is a new session.
+const MIN_TIME_REWIND_SECONDS: f64 = 1.0;
+
+/// iRacing uses this lap count for timed and unlimited sessions.
+const NO_LAP_LIMIT: i32 = 32767;
+
+/// A session with more time than this has no time limit. iRacing reports 7 days for these.
+const NO_TIME_LIMIT_SECONDS: f64 = 48.0 * 3600.0;
+
 /// TrkLoc value for a car on the track surface.
 const TRK_LOC_ON_TRACK: i32 = 3;
 
@@ -34,6 +56,14 @@ pub fn wrapped_pct_delta(a: f32, b: f32) -> f32 {
         d += 1.0;
     }
     d
+}
+
+/// Adds a sample, and removes the oldest samples when there are more than `limit`.
+fn push_sample(samples: &mut VecDeque<f32>, sample: f32, limit: usize) {
+    samples.push_back(sample);
+    while samples.len() > limit {
+        samples.pop_front();
+    }
 }
 
 /// Median of a small sample set. Returns None for an empty input.
@@ -87,6 +117,7 @@ const ONE_LAP_TO_GREEN: u32 = 0x0200;
 const GREEN_HELD: u32 = 0x0400;
 const CAUTION: u32 = 0x4000;
 const CAUTION_WAVING: u32 = 0x8000;
+const CHECKERED_FLAG: u32 = 0x0001;
 
 // Mask for all yellow, caution and transition flags: yellow, yellow_waving, one_lap_to_green,
 // green_held, caution and caution_waving.
@@ -108,18 +139,6 @@ pub struct StintData {
     pub laps: Vec<i32>,
     pub green_flag_laps: u64,
     pub yellow_flag_laps: u64,
-}
-
-#[derive(Clone, Debug)]
-pub struct DebugSnapshot {
-    pub lap_number: i32,
-    pub lap_dist_pct: f32,
-    pub fuel_level: f32,
-    pub avg_estimate: Option<f32>,
-    pub push_estimate: Option<f32>,
-    pub low_estimate: Option<f32>,
-    pub max_estimate: Option<f32>,
-    pub is_yellow_flag: bool,
 }
 
 /// Snapshot for each lap, to show the fuel estimates for all laps.
@@ -233,11 +252,22 @@ pub fn simulate_race_strategy(
         }
 
         // A pit stop is necessary. The car can stop only at the end of a lap.
-        num_stops += 1;
         // If the fuel does not last to the end of this lap, that is still the first possible stop.
-        position = (position + laps_on_current_fuel)
+        let stop = (position + laps_on_current_fuel)
             .floor()
+            .min((total_laps - 1) as f32)
             .max(position.ceil());
+        if stop >= total_laps as f32 {
+            // This is the last lap, so there is no stop before the finish.
+            return SimulationResult {
+                num_stops,
+                fuel_margin: fuel - remaining_laps * fuel_per_lap,
+                can_finish: false,
+                pit_details,
+            };
+        }
+        num_stops += 1;
+        position = stop;
         remaining_laps = total_laps as f32 - position;
         let pit_lap = position as i32;
 
@@ -276,6 +306,16 @@ pub fn simulate_race_strategy(
     }
 }
 
+/// The number of full laps that the leader is in front, from a position in the middle of a lap.
+/// Returns 0 when the frame does not have the leader.
+fn laps_down_in_lap(frame: &TelemetryFrame) -> i32 {
+    let Some(leader) = frame.drivers.iter().find(|driver| driver.position == 1) else {
+        return 0;
+    };
+    let is_behind_on_track = leader.lap_dist_pct < frame.lap_dist_pct;
+    (leader.lap - frame.lap_current - i32::from(is_behind_on_track)).max(0)
+}
+
 /// Runs one strategy simulation for each fuel use per lap in
 /// `fuel_per_lap`. The results are in the same order as the input, which is
 /// LOW, AVG, PUSH and MAX.
@@ -295,6 +335,17 @@ pub fn compute_all_simulations(
             fuel_capacity,
         )
     })
+}
+
+/// How much of the current lap the app saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LapCoverage {
+    /// There is no frame in this session yet.
+    NoFrame,
+    /// The app missed a part of the lap, or the car did not drive all of it. The fuel use is not
+    /// the fuel use of a lap.
+    Partial,
+    Full,
 }
 
 #[derive(Clone)]
@@ -325,9 +376,8 @@ pub struct AppState {
 
     // Session number, to find session changes.
     pub last_session_num: i32,
-
-    // Debug tracking
-    pub debug_snapshots: Vec<DebugSnapshot>,
+    /// The last `sub_session_id` that is not 0, or 0 if there was none.
+    last_sub_session_id: i32,
 
     // Snapshots for each lap, to show the fuel estimates for all laps. There is no limit.
     pub lap_snapshots: Vec<LapSnapshot>,
@@ -338,8 +388,9 @@ pub struct AppState {
     // Pit stop data: car_idx -> (pit_count, last_known_laps_since_pit)
     pub pit_stop_tracker: std::collections::HashMap<i32, (i32, i32)>,
 
-    // Fuel capacity data, to find restricted tanks.
+    // The highest fuel level in the session.
     pub observed_max_fuel: f32,
+    // The capacity from the observed fills, if the session limit is not known.
     pub actual_fuel_capacity: Option<f32>,
 
     // The last 100 errors.
@@ -352,6 +403,18 @@ pub struct AppState {
     pub car_length: std::collections::HashMap<i32, f32>,
     // Previous CarLeftRight value, to find the change to clear.
     pub prev_car_left_right: i32,
+
+    // The current lap.
+    lap_coverage: LapCoverage,
+    lap_has_pit_activity: bool,
+    lap_fuel_added: f32,
+    lap_start_time: f64,
+
+    // True from the first liter of a refuel until the car leaves the pit road.
+    is_refuel_counted: bool,
+
+    // Times of the last green laps, in seconds.
+    green_lap_times: VecDeque<f32>,
 }
 
 impl AppState {
@@ -380,7 +443,7 @@ impl AppState {
             last_fuel_level: 0.0,
             laps_down: 0,
             last_session_num: -1, // Start with -1 to detect first session
-            debug_snapshots: Vec::new(),
+            last_sub_session_id: 0,
             lap_snapshots: Vec::new(),
             input_history: VecDeque::with_capacity(3600), // 60 seconds at 60Hz
             pit_stop_tracker: std::collections::HashMap::new(),
@@ -390,6 +453,12 @@ impl AppState {
             car_length_samples: std::collections::HashMap::new(),
             car_length: std::collections::HashMap::new(),
             prev_car_left_right: LR_OFF,
+            lap_coverage: LapCoverage::NoFrame,
+            lap_has_pit_activity: false,
+            lap_fuel_added: 0.0,
+            lap_start_time: 0.0,
+            is_refuel_counted: false,
+            green_lap_times: VecDeque::with_capacity(LAP_TIME_SAMPLES),
         }
     }
 
@@ -470,10 +539,7 @@ impl AppState {
         }
 
         let samples = self.car_length_samples.entry(class_id).or_default();
-        samples.push_back(length_m);
-        while samples.len() > CAR_LENGTH_SAMPLES {
-            samples.pop_front();
-        }
+        push_sample(samples, length_m, CAR_LENGTH_SAMPLES);
 
         if let Some(m) = median(samples) {
             self.car_length.insert(class_id, m);
@@ -528,7 +594,12 @@ impl AppState {
         self.observed_max_fuel = 0.0;
         self.actual_fuel_capacity = None;
         self.lap_snapshots.clear();
-        self.debug_snapshots.clear();
+        self.lap_coverage = LapCoverage::NoFrame;
+        self.lap_has_pit_activity = false;
+        self.lap_fuel_added = 0.0;
+        self.lap_start_time = 0.0;
+        self.is_refuel_counted = false;
+        self.green_lap_times.clear();
         // last_session_num is not reset, so that the next session change can be found.
     }
 
@@ -537,34 +608,15 @@ impl AppState {
         self.latency_ms = latency;
         self.frame_count += 1;
 
-        // Find a session change (practice to qualifying to race, and so on).
-        if self.last_session_num >= 0 && frame.session_num != self.last_session_num {
-            // New session: reset all data.
+        if self.is_new_session(&frame) {
             self.reset();
         }
         self.last_session_num = frame.session_num;
-
-        // Record the maximum fuel level seen, to find restricted tanks.
-        if frame.fuel_level > self.observed_max_fuel {
-            self.observed_max_fuel = frame.fuel_level;
+        if frame.sub_session_id != 0 {
+            self.last_sub_session_id = frame.sub_session_id;
         }
 
-        // Find the real fuel capacity when the fuel level stops increasing. If the observed maximum
-        // is much less than the capacity from FuelLevelPct, the tank is restricted (a league
-        // restriction).
-        let calculated_capacity = frame.fuel_capacity;
-        if self.observed_max_fuel > 10.0 && calculated_capacity > 10.0 {
-            // If the observed maximum is 10 L or more below the calculated capacity, the tank is
-            // probably restricted.
-            let capacity_diff = calculated_capacity - self.observed_max_fuel;
-            if capacity_diff > 10.0 {
-                // Restricted tank: use the observed maximum as the capacity.
-                self.actual_fuel_capacity = Some(self.observed_max_fuel);
-            } else if self.actual_fuel_capacity.is_none() {
-                // No restriction: use the calculated capacity.
-                self.actual_fuel_capacity = Some(calculated_capacity);
-            }
-        }
+        self.update_fuel_capacity(&frame);
 
         // Update history
         self.speed_history.push_back(frame.speed);
@@ -602,9 +654,7 @@ impl AppState {
         // Record the flag status. Look for all yellow and caution flags.
         let yellow_now = (frame.session_flags & YELLOW_FLAGS_MASK) != 0;
 
-        if yellow_now != self.is_yellow_flag {
-            self.is_yellow_flag = yellow_now;
-        }
+        self.is_yellow_flag = yellow_now;
 
         if self.is_yellow_flag {
             self.lap_yellow_flags += 1;
@@ -612,88 +662,8 @@ impl AppState {
             self.lap_green_flags += 1;
         }
 
-        // Find a lap change.
-        if frame.lap_current != self.current_lap && self.current_lap > 0 {
-            // The lap is complete.
-            let fuel_used = self.lap_start_fuel - frame.fuel_level;
-
-            // Find a pit stop on this lap. A large fuel increase, or negative fuel use, means a
-            // refuel during the lap.
-            let had_pit_stop = fuel_used < 0.0;
-
-            // Record the lap only if the fuel use is positive and possible, or if it was a pit lap.
-            if fuel_used > 0.0 {
-                let lap_data = LapData {
-                    lap_number: self.current_lap,
-                    fuel_used,
-                    green_flag_count: self.lap_green_flags,
-                    yellow_flag_count: self.lap_yellow_flags,
-                    had_pit_activity: had_pit_stop,
-                };
-
-                self.lap_data.push(lap_data);
-
-                // Update current stint
-                if let Some(stint) = self.stints.get_mut(self.current_stint) {
-                    stint.laps.push(self.current_lap);
-
-                    // A lap with any yellow flag is a yellow lap. Else it is green.
-                    if self.lap_yellow_flags > 0 {
-                        stint.yellow_flag_laps += 1;
-                    } else {
-                        stint.green_flag_laps += 1;
-                    }
-                }
-
-                // Record a lap snapshot for the debug chart, with the fuel estimates at the end of
-                // each lap.
-                let total_laps = self.get_effective_total_laps();
-                let lap_snapshot = LapSnapshot {
-                    lap_number: self.current_lap,
-                    fuel_level_at_start: self.lap_start_fuel,
-                    fuel_used: Some(fuel_used),
-                    avg_estimate: self.avg_fuel_pct_of_total(total_laps),
-                    push_estimate: self.avg_fuel_push_pct_of_total(total_laps),
-                    low_estimate: self.avg_fuel_low_pct_of_total(total_laps),
-                    max_estimate: self.max_fuel_usage(),
-                    was_yellow_lap: self.lap_yellow_flags > 0,
-                    // Raw SDK values, to debug partial fuel in leagues.
-                    fuel_level_pct: frame.fuel_level_pct,
-                    fuel_max_ltr: frame.fuel_max_ltr,
-                    fuel_capacity_calculated: frame.fuel_capacity,
-                };
-                self.lap_snapshots.push(lap_snapshot);
-            }
-
-            // Update the laps down only when the player lap changes.
-            self.laps_down = (frame.leader_lap - frame.lap_current).max(0);
-
-            self.lap_start_fuel = frame.fuel_level;
-            self.lap_green_flags = 0;
-            self.lap_yellow_flags = 0;
-        }
-
-        // Start the lap tracking on the first update.
-        if self.current_lap == 0 && frame.lap_current > 0 {
-            self.lap_start_fuel = frame.fuel_level;
-        }
-
-        self.current_lap = frame.lap_current;
-
-        // Find a pit stop (a large fuel increase).
-        if frame.fuel_level > self.last_fuel_level + 5.0 && self.last_fuel_level > 0.0 {
-            // New stint.
-            self.current_stint += 1;
-            self.stints.push(StintData {
-                stint_number: self.current_stint + 1,
-                laps: Vec::new(),
-                green_flag_laps: 0,
-                yellow_flag_laps: 0,
-            });
-            self.lap_start_fuel = frame.fuel_level;
-        }
-
-        self.last_fuel_level = frame.fuel_level;
+        self.update_refuel(&frame);
+        self.update_lap(&frame);
 
         // Record the pit stops of all drivers.
         for driver in &frame.drivers {
@@ -721,29 +691,169 @@ impl AppState {
         // still from the previous frame.
         self.update_car_lengths(&frame);
 
-        self.latest_frame = frame.clone();
+        self.latest_frame = frame;
+    }
 
-        // Record a debug snapshot. Take one sample each 10 frames, to keep the data small.
-        if self.frame_count.is_multiple_of(10) && frame.lap_current > 0 {
-            let total_laps = self.get_effective_total_laps();
-            let snapshot = DebugSnapshot {
-                lap_number: frame.lap_current,
-                lap_dist_pct: frame.lap_dist_pct,
-                fuel_level: frame.fuel_level,
-                avg_estimate: self.avg_fuel_pct_of_total(total_laps),
-                push_estimate: self.avg_fuel_push_pct_of_total(total_laps),
-                low_estimate: self.avg_fuel_low_pct_of_total(total_laps),
-                max_estimate: self.max_fuel_usage(),
-                is_yellow_flag: self.is_yellow_flag,
-            };
-            self.debug_snapshots.push(snapshot);
+    /// Returns true when the frame is from a different session than the previous frame.
+    ///
+    /// A new server can have the same session number as the old one. Then the sub-session ID, the
+    /// session time or the track shows the change. The ID and the track length are 0 until the
+    /// sender reads the session info.
+    fn is_new_session(&self, frame: &TelemetryFrame) -> bool {
+        if self.lap_coverage == LapCoverage::NoFrame {
+            return false;
+        }
+        let previous = &self.latest_frame;
+        let is_other_track = previous.track_length_meters > 0.0
+            && frame.track_length_meters > 0.0
+            && previous.track_length_meters != frame.track_length_meters;
+        let is_other_server = self.last_sub_session_id != 0
+            && frame.sub_session_id != 0
+            && self.last_sub_session_id != frame.sub_session_id;
+        frame.session_num != self.last_session_num
+            || is_other_server
+            || frame.session_time < previous.session_time - MIN_TIME_REWIND_SECONDS
+            || is_other_track
+    }
 
-            // Limit the history to 3600 samples (60 seconds at 60 Hz), to limit the memory and the
-            // render time.
-            if self.debug_snapshots.len() > 3600 {
-                self.debug_snapshots.remove(0);
+    /// Finds the capacity of a restricted tank from the fuel levels, if the sender does not know
+    /// the session limit.
+    fn update_fuel_capacity(&mut self, frame: &TelemetryFrame) {
+        self.observed_max_fuel = self.observed_max_fuel.max(frame.fuel_level);
+
+        if frame.fuel_max_ltr >= 1.0 {
+            // The capacity of the frame already includes the limit. A low fuel level only means
+            // that the car did not start with a full tank.
+            self.actual_fuel_capacity = None;
+        } else if self.observed_max_fuel > 10.0 && frame.fuel_capacity > 10.0 {
+            // If the observed maximum is 10 L or more below the calculated capacity, the tank is
+            // probably restricted.
+            let is_restricted = frame.fuel_capacity - self.observed_max_fuel > 10.0;
+            self.actual_fuel_capacity = Some(if is_restricted {
+                self.observed_max_fuel
+            } else {
+                frame.fuel_capacity
+            });
+        }
+    }
+
+    /// Finds pit activity and refuels. A refuel in the pits adds a little fuel in each frame.
+    fn update_refuel(&mut self, frame: &TelemetryFrame) {
+        let is_on_pit_road = frame.on_pit_road != 0;
+        if !is_on_pit_road {
+            self.is_refuel_counted = false;
+        }
+        self.lap_has_pit_activity |= is_on_pit_road;
+
+        let fuel_added = frame.fuel_level - self.last_fuel_level;
+        let is_refuel = self.last_fuel_level > 0.0
+            && (fuel_added > MIN_FUEL_JUMP_LITERS || (is_on_pit_road && fuel_added > 0.0));
+        self.last_fuel_level = frame.fuel_level;
+        if !is_refuel {
+            return;
+        }
+
+        self.lap_has_pit_activity = true;
+        self.lap_fuel_added += fuel_added;
+        if !self.is_refuel_counted {
+            self.is_refuel_counted = is_on_pit_road;
+            self.current_stint += 1;
+            self.stints.push(StintData {
+                stint_number: self.current_stint + 1,
+                laps: Vec::new(),
+                green_flag_laps: 0,
+                yellow_flag_laps: 0,
+            });
+        }
+    }
+
+    /// Records the lap that ended, and starts the next one.
+    fn update_lap(&mut self, frame: &TelemetryFrame) {
+        let is_first_frame = self.lap_coverage == LapCoverage::NoFrame;
+        if !is_first_frame && frame.lap_current == self.current_lap {
+            let previous_pct = self.latest_frame.lap_dist_pct;
+            // The lap number can change some frames after the lap distance.
+            let is_at_line = previous_pct > 0.95 && frame.lap_dist_pct < 0.05;
+            let was_moved = previous_pct - frame.lap_dist_pct > MAX_REVERSE_PCT && !is_at_line;
+            // iRacing reports no fuel when the player is not in the car.
+            if was_moved || frame.fuel_level <= 0.0 {
+                self.lap_coverage = LapCoverage::Partial;
+            }
+            return;
+        }
+
+        let crossed_line = !is_first_frame && frame.lap_current == self.current_lap + 1;
+        if crossed_line && self.current_lap > 0 && self.lap_coverage == LapCoverage::Full {
+            self.record_lap(frame);
+        }
+
+        // Later in the lap, the leader can cross the line before the player does. Thus the laps
+        // down change only at the line.
+        self.laps_down = if is_first_frame {
+            laps_down_in_lap(frame)
+        } else {
+            (frame.leader_lap - frame.lap_current).max(0)
+        };
+
+        self.lap_coverage = if crossed_line || frame.lap_dist_pct <= LAP_START_MAX_PCT {
+            LapCoverage::Full
+        } else {
+            LapCoverage::Partial
+        };
+        self.lap_has_pit_activity = frame.on_pit_road != 0;
+        self.lap_fuel_added = 0.0;
+        self.lap_start_time = frame.session_time;
+        self.lap_start_fuel = frame.fuel_level;
+        self.lap_green_flags = 0;
+        self.lap_yellow_flags = 0;
+        self.current_lap = frame.lap_current;
+    }
+
+    /// Records the current lap, which ends with this frame.
+    fn record_lap(&mut self, frame: &TelemetryFrame) {
+        let fuel_used = self.lap_start_fuel + self.lap_fuel_added - frame.fuel_level;
+        let is_possible = fuel_used > 0.0 && frame.fuel_level > 0.0;
+        if !is_possible {
+            return;
+        }
+
+        let is_yellow_lap = self.lap_yellow_flags > 0;
+        self.lap_data.push(LapData {
+            lap_number: self.current_lap,
+            fuel_used,
+            green_flag_count: self.lap_green_flags,
+            yellow_flag_count: self.lap_yellow_flags,
+            had_pit_activity: self.lap_has_pit_activity,
+        });
+
+        if let Some(stint) = self.stints.get_mut(self.current_stint) {
+            stint.laps.push(self.current_lap);
+            if is_yellow_lap {
+                stint.yellow_flag_laps += 1;
+            } else {
+                stint.green_flag_laps += 1;
             }
         }
+
+        let lap_time = (frame.session_time - self.lap_start_time) as f32;
+        if !is_yellow_lap && !self.lap_has_pit_activity && lap_time > 0.0 {
+            push_sample(&mut self.green_lap_times, lap_time, LAP_TIME_SAMPLES);
+        }
+
+        let total_laps = self.get_effective_total_laps();
+        self.lap_snapshots.push(LapSnapshot {
+            lap_number: self.current_lap,
+            fuel_level_at_start: self.lap_start_fuel,
+            fuel_used: Some(fuel_used),
+            avg_estimate: self.avg_fuel_pct_of_total(total_laps),
+            push_estimate: self.avg_fuel_push_pct_of_total(total_laps),
+            low_estimate: self.avg_fuel_low_pct_of_total(total_laps),
+            max_estimate: self.max_fuel_usage(),
+            was_yellow_lap: is_yellow_lap,
+            fuel_level_pct: frame.fuel_level_pct,
+            fuel_max_ltr: frame.fuel_max_ltr,
+            fuel_capacity_calculated: frame.fuel_capacity,
+        });
     }
 
     pub fn update_hz(&mut self, frames_in_last_second: u64) {
@@ -780,77 +890,15 @@ impl AppState {
             .collect()
     }
 
-    // Returns the outlier filter data for debugging.
-    pub fn get_outlier_debug_info(&self) -> String {
-        let mut green_laps: Vec<f32> = Vec::new();
-
-        for (i, lap) in self.lap_data.iter().enumerate() {
-            // Only include green flag laps
-            if lap.yellow_flag_count > 0 {
-                continue;
-            }
-
-            // Skip laps with pit activity
-            if lap.had_pit_activity {
-                continue;
-            }
-
-            // Find out if this is the first green lap after a yellow or after the race start.
-            let is_first_green_after_yellow = if i == 0 {
-                // First recorded lap (usually lap 2). Skip it, because it is after the race start.
-                true
-            } else {
-                // Find out if the previous lap was yellow.
-                let prev_lap = &self.lap_data[i - 1];
-                prev_lap.yellow_flag_count > 0
-            };
-
-            // Include the lap only if it is NOT the first green lap after a yellow.
-            if !is_first_green_after_yellow {
-                green_laps.push(lap.fuel_used);
-            }
-        }
-
-        if green_laps.is_empty() {
-            return format!(
-                "No eligible laps recorded yet (total laps: {})",
-                self.lap_data.len()
-            );
-        }
-
-        if green_laps.len() < 2 {
-            return format!(
-                "Eligible: {} (need 2+ for outlier filter) | Total laps: {}",
-                green_laps.len(),
-                self.lap_data.len()
-            );
-        }
-
-        let mean = green_laps.iter().sum::<f32>() / green_laps.len() as f32;
-        let variance = green_laps
-            .iter()
-            .map(|v| {
-                let diff = v - mean;
-                diff * diff
-            })
-            .sum::<f32>()
-            / green_laps.len() as f32;
-        let std_dev = variance.sqrt();
-
-        let min_bound = mean - 2.0 * std_dev;
-        let max_bound = mean + 2.0 * std_dev;
-
-        let filtered = self.filter_outliers(green_laps.clone());
-
-        format!(
-            "Eligible: {} | After filter: {} | Mean: {:.3}L | StdDev: {:.3}L\nBounds: [{:.3}L - {:.3}L]",
-            green_laps.len(),
-            filtered.len(),
-            mean,
-            std_dev,
-            min_bound.max(0.0),
-            max_bound
-        )
+    /// The mean fuel use of the laps, or `None` if there are no laps.
+    fn mean_fuel(&self, lap_numbers: &[i32]) -> Option<f32> {
+        let fuel: Vec<f32> = self
+            .get_filtered_fuel_data()
+            .into_iter()
+            .filter(|(lap_number, _)| lap_numbers.contains(lap_number))
+            .map(|(_, fuel_used)| fuel_used)
+            .collect();
+        (!fuel.is_empty()).then(|| fuel.iter().sum::<f32>() / fuel.len() as f32)
     }
 
     // Calculate average fuel usage from percentage of total laps (e.g., 10%)
@@ -858,68 +906,7 @@ impl AppState {
     // Uses the new strategy lap assignment logic
     pub fn avg_fuel_pct_of_total(&self, total_laps: i32) -> Option<f32> {
         let (avg_laps, _, _) = self.get_strategy_lap_assignments(total_laps);
-        if avg_laps.is_empty() {
-            return None;
-        }
-
-        let sum: f32 = avg_laps
-            .iter()
-            .filter_map(|&lap_num| {
-                self.lap_data
-                    .iter()
-                    .find(|l| l.lap_number == lap_num)
-                    .map(|l| l.fuel_used)
-            })
-            .sum();
-
-        Some(sum / avg_laps.len() as f32)
-    }
-
-    // Calculate average fuel usage from last N green flag laps
-    // Excludes pit laps and first lap after yellow/start
-    pub fn avg_fuel_last_n_green(&self, n: usize) -> Option<f32> {
-        let mut green_laps: Vec<f32> = Vec::new();
-
-        for (i, lap) in self.lap_data.iter().enumerate().rev() {
-            if green_laps.len() >= n {
-                break;
-            }
-
-            // Only include green flag laps
-            if lap.yellow_flag_count > 0 {
-                continue;
-            }
-
-            // Skip laps with pit activity
-            if lap.had_pit_activity {
-                continue;
-            }
-
-            // Check if this is the first green lap after a yellow or race start
-            let is_first_green_after_yellow = if i == 0 {
-                true // First recorded lap - skip as it's after race start
-            } else {
-                let prev_lap = &self.lap_data[i - 1];
-                prev_lap.yellow_flag_count > 0
-            };
-
-            // Only include if NOT the first green after yellow
-            if !is_first_green_after_yellow {
-                green_laps.push(lap.fuel_used);
-            }
-        }
-
-        if green_laps.is_empty() {
-            None
-        } else {
-            // Filter outliers before averaging
-            let filtered = self.filter_outliers(green_laps);
-            if filtered.is_empty() {
-                None
-            } else {
-                Some(filtered.iter().sum::<f32>() / filtered.len() as f32)
-            }
-        }
+        self.mean_fuel(&avg_laps)
     }
 
     // Calculate average fuel usage from percentage of total laps (lowest fuel usage)
@@ -927,93 +914,7 @@ impl AppState {
     // Uses the new strategy lap assignment logic (laps <= AVG fuel)
     pub fn avg_fuel_low_pct_of_total(&self, total_laps: i32) -> Option<f32> {
         let (_, _, low_laps) = self.get_strategy_lap_assignments(total_laps);
-        if low_laps.is_empty() {
-            return None;
-        }
-
-        let sum: f32 = low_laps
-            .iter()
-            .filter_map(|&lap_num| {
-                self.lap_data
-                    .iter()
-                    .find(|l| l.lap_number == lap_num)
-                    .map(|l| l.fuel_used)
-            })
-            .sum();
-
-        Some(sum / low_laps.len() as f32)
-    }
-
-    // Calculate average fuel usage from N lowest fuel usage green flag laps
-    // Excludes first green lap after yellow flags or race start, and pit laps
-    pub fn avg_fuel_low_n_green(&self, n: usize) -> Option<f32> {
-        let mut green_laps: Vec<f32> = Vec::new();
-
-        for (i, lap) in self.lap_data.iter().enumerate() {
-            // Only include green flag laps
-            if lap.yellow_flag_count > 0 {
-                continue;
-            }
-
-            // Skip laps with pit activity
-            if lap.had_pit_activity {
-                continue;
-            }
-
-            // Check if this is the first lap after a pit stop
-            let is_first_lap_after_pit = if i > 0 {
-                self.lap_data[i - 1].had_pit_activity
-            } else {
-                false
-            };
-
-            // Skip first lap after pit
-            if is_first_lap_after_pit {
-                continue;
-            }
-
-            // Check if this is the first green lap after a yellow or race start
-            let is_first_green_after_yellow = if i == 0 {
-                // First recorded lap (likely lap 2) - skip as it's after race start
-                true
-            } else {
-                // Check if previous lap was yellow
-                let prev_lap = &self.lap_data[i - 1];
-                prev_lap.yellow_flag_count > 0
-            };
-
-            // Only include if NOT the first green after yellow
-            if !is_first_green_after_yellow {
-                green_laps.push(lap.fuel_used);
-            }
-        }
-
-        if green_laps.is_empty() {
-            return None;
-        }
-
-        // Filter outliers before taking lowest 5
-        let filtered = self.filter_outliers(green_laps);
-
-        if filtered.is_empty() {
-            return None;
-        }
-
-        // Sort ascending and take bottom N
-        let mut sorted = filtered;
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let low_n: Vec<f32> = sorted.into_iter().take(n).collect();
-
-        if low_n.is_empty() {
-            None
-        } else {
-            Some(low_n.iter().sum::<f32>() / low_n.len() as f32)
-        }
-    }
-
-    // Calculate average fuel usage from 5 lowest fuel usage green flag laps (legacy)
-    pub fn avg_fuel_low_5_green(&self) -> Option<f32> {
-        self.avg_fuel_low_n_green(5)
+        self.mean_fuel(&low_laps)
     }
 
     // Calculate average fuel usage from percentage of total laps (highest fuel usage)
@@ -1021,79 +922,7 @@ impl AppState {
     // Uses AVG-threshold filtering to ensure PUSH > AVG
     pub fn avg_fuel_push_pct_of_total(&self, total_laps: i32) -> Option<f32> {
         let (_, push_laps, _) = self.get_strategy_lap_assignments(total_laps);
-        if push_laps.is_empty() {
-            return None;
-        }
-
-        let sum: f32 = push_laps
-            .iter()
-            .filter_map(|&lap_num| {
-                self.lap_data
-                    .iter()
-                    .find(|l| l.lap_number == lap_num)
-                    .map(|l| l.fuel_used)
-            })
-            .sum();
-
-        Some(sum / push_laps.len() as f32)
-    }
-
-    // Calculate average fuel usage from top N highest usage laps (push pace)
-    // Only includes green flag laps, no pit laps, no first after yellow
-    pub fn avg_fuel_top_n_push(&self, n: usize) -> Option<f32> {
-        let mut eligible_laps: Vec<f32> = Vec::new();
-
-        for (i, lap) in self.lap_data.iter().enumerate() {
-            // Only include green flag laps
-            if lap.yellow_flag_count > 0 {
-                continue;
-            }
-
-            // Skip laps with pit activity
-            if lap.had_pit_activity {
-                continue;
-            }
-
-            // Check if this is the first green lap after a yellow or race start
-            let is_first_green_after_yellow = if i == 0 {
-                true
-            } else {
-                let prev_lap = &self.lap_data[i - 1];
-                prev_lap.yellow_flag_count > 0
-            };
-
-            // Only include if NOT the first green after yellow
-            if !is_first_green_after_yellow {
-                eligible_laps.push(lap.fuel_used);
-            }
-        }
-
-        if eligible_laps.is_empty() {
-            return None;
-        }
-
-        // Filter outliers
-        let filtered = self.filter_outliers(eligible_laps);
-
-        if filtered.is_empty() {
-            return None;
-        }
-
-        // Sort descending and take top N
-        let mut sorted = filtered;
-        sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
-        let top_n: Vec<f32> = sorted.into_iter().take(n).collect();
-
-        if top_n.is_empty() {
-            None
-        } else {
-            Some(top_n.iter().sum::<f32>() / top_n.len() as f32)
-        }
-    }
-
-    // Calculate average fuel usage from top 5 highest usage laps (legacy)
-    pub fn avg_fuel_top_5_push(&self) -> Option<f32> {
-        self.avg_fuel_top_n_push(5)
+        self.mean_fuel(&push_laps)
     }
 
     // Find highest fuel usage (single lap max from PUSH laps only)
@@ -1130,7 +959,13 @@ impl AppState {
     // started, so subtract 1 and add the progress. For example, lap 5 at 65% is 4 completed laps +
     // 0.65, which is 4.65.
     pub fn get_current_lap_fractional(&self) -> f32 {
-        (self.current_lap - 1) as f32 + self.latest_frame.lap_dist_pct
+        (self.current_lap - 1) as f32 + self.lap_progress()
+    }
+
+    /// The fraction of the current lap that is complete. iRacing can report -1 for a car that is
+    /// not on the track.
+    pub fn lap_progress(&self) -> f32 {
+        self.latest_frame.lap_dist_pct.clamp(0.0, 1.0)
     }
 
     // Get pit stop count for a driver
@@ -1169,73 +1004,73 @@ impl AppState {
         (needed - self.latest_frame.fuel_level).max(0.0)
     }
 
-    // Calculate fuel needed to finish a race (push pace) including partial lap
-    pub fn fuel_to_finish_push(&self, total_laps: i32, max_usage: f32) -> f32 {
-        // Calculate laps remaining from current position (including partial lap)
-        let current_lap_fractional = self.get_current_lap_fractional();
-        let laps_remaining = (total_laps as f32 - current_lap_fractional).max(0.0);
-        let needed = laps_remaining * max_usage;
-        (needed - self.latest_frame.fuel_level).max(0.0)
+    /// Returns the laps that the player car drives in the session. For lap races, this comes from
+    /// SessionLapsTotal. For timed races, it is an estimate.
+    ///
+    /// The race ends when the leader finishes, so a lapped car drives fewer laps than the leader.
+    pub fn get_effective_total_laps(&self) -> i32 {
+        let frame = &self.latest_frame;
+        let has_lap_limit = (1..NO_LAP_LIMIT).contains(&frame.session_laps_total);
+        if !has_lap_limit && frame.session_flags & CHECKERED_FLAG != 0 {
+            // The leader finished, so this is the last lap of each car.
+            return self.current_lap;
+        }
+
+        let leader_laps = if has_lap_limit {
+            frame.session_laps_total
+        } else if (1..NO_LAP_LIMIT).contains(&frame.session_laps_remain_ex) {
+            frame.leader_lap + frame.session_laps_remain_ex
+        } else {
+            self.leader_laps_from_time()
+                .unwrap_or(frame.leader_lap.max(10) + 20)
+        };
+        (leader_laps - self.laps_down).clamp(0, NO_LAP_LIMIT)
     }
 
-    // Calculate estimated laps remaining for timed races
-    pub fn estimate_laps_remaining_timed(&self, session_length_minutes: f32) -> Option<f32> {
-        if self.lap_data.len() < 2 {
+    /// Estimates the laps of the leader in a timed session. Returns `None` when the session has no
+    /// time limit or when there is no lap time.
+    fn leader_laps_from_time(&self) -> Option<i32> {
+        let frame = &self.latest_frame;
+        let leader_lap = frame.leader_lap.max(self.current_lap);
+        let time_remain = frame.session_time_remain;
+        if time_remain <= 0.0 {
+            let is_time_over = frame.session_laps_total >= NO_LAP_LIMIT && frame.session_time > 0.0;
+            return is_time_over.then_some(leader_lap);
+        }
+        if time_remain >= NO_TIME_LIMIT_SECONDS {
             return None;
         }
 
-        // Calculate average lap time from completed laps
-        let total_laps = self.lap_data.len() as f32;
-        let time_per_lap = self.latest_frame.session_time / total_laps as f64;
-
-        // Calculate remaining time
-        let session_length_seconds = session_length_minutes * 60.0;
-        let remaining_seconds = session_length_seconds - self.latest_frame.session_time as f32;
-
-        if remaining_seconds <= 0.0 {
-            return Some(0.0);
-        }
-
-        Some(remaining_seconds / time_per_lap as f32)
+        // Without the position of the leader, use the middle of the lap.
+        let leader_progress = frame
+            .drivers
+            .iter()
+            .find(|driver| driver.position == 1 && driver.lap == leader_lap)
+            .map_or(0.5, |leader| f64::from(leader.lap_dist_pct));
+        let laps_in_time = time_remain / self.lap_time_estimate()?;
+        // The leader finishes the lap in which the time ends.
+        Some(leader_lap.saturating_add((leader_progress + laps_in_time) as i32))
     }
 
-    // Returns the total laps for the session. For lap races, this is SessionLapsTotal. For timed
-    // races, it is an estimate. Uses SessionLapsRemainEx when it is valid, as iRon does.
-    pub fn get_effective_total_laps(&self) -> i32 {
-        // iRacing uses 32767 for timed and unlimited sessions.
-        const TIMED_SESSION_THRESHOLD: i32 = 32767;
-
-        // If SessionLapsTotal is less than 32767, the race has a lap count.
-        if self.latest_frame.session_laps_total > 0
-            && self.latest_frame.session_laps_total < TIMED_SESSION_THRESHOLD
-        {
-            return self.latest_frame.session_laps_total - self.laps_down;
-        }
-
-        // Timed session (SessionLapsTotal == 32767). Use SessionLapsRemainEx if it is valid (not
-        // 32767).
-        if self.latest_frame.session_laps_remain_ex > 0
-            && self.latest_frame.session_laps_remain_ex < TIMED_SESSION_THRESHOLD
-        {
-            // Total laps = current lap + remaining laps.
-            return self.latest_frame.leader_lap + self.latest_frame.session_laps_remain_ex;
-        }
-
-        // Fallback: calculate from the remaining session time, as iRon does.
-        if self.current_lap >= 2 && self.latest_frame.session_time_remain > 0.0 {
-            // Estimate the lap time from the current progress.
-            let avg_lap_time_seconds =
-                self.latest_frame.session_time / self.current_lap.max(1) as f64;
-
-            if avg_lap_time_seconds > 0.0 {
-                let estimated_remaining =
-                    (self.latest_frame.session_time_remain / avg_lap_time_seconds + 0.5) as i32;
-                return self.latest_frame.leader_lap + estimated_remaining;
-            }
-        }
-
-        // Last fallback: the leader lap plus a buffer.
-        self.latest_frame.leader_lap.max(10) + 20
+    /// Estimates the time of a green lap in seconds.
+    fn lap_time_estimate(&self) -> Option<f64> {
+        let frame = &self.latest_frame;
+        let class_lap_time = || {
+            frame
+                .drivers
+                .iter()
+                .find(|driver| driver.car_idx == frame.player_car_idx)
+                .map(|player| player.class_est_lap_time)
+                .filter(|seconds| *seconds > 0.0)
+        };
+        let session_average = || {
+            (self.current_lap >= 2 && frame.session_time > 0.0)
+                .then(|| frame.session_time / f64::from(self.current_lap))
+        };
+        median(&self.green_lap_times)
+            .or_else(class_lap_time)
+            .map(f64::from)
+            .or_else(session_average)
     }
 
     /// Returns the real fuel capacity, with league restrictions. If a restricted tank was found,
@@ -1272,8 +1107,9 @@ impl AppState {
         (fuel_needed - self.latest_frame.fuel_level).max(0.0)
     }
 
-    /// Calculates when to pit and how much fuel to add. Returns (pit_lap, fuel_to_add). pit_lap=0
-    /// means that no stop is necessary.
+    /// Calculates the last lap for a stop and the fuel to add there, on top of the fuel that is then
+    /// in the tank. Returns (pit_lap, fuel_to_add). pit_lap=0 means that no stop is necessary, or
+    /// that this is the last lap.
     pub fn calculate_pit_strategy(
         &self,
         fuel_per_lap: f32,
@@ -1284,70 +1120,27 @@ impl AppState {
             return (0, 0.0);
         }
 
-        let current_fuel = self.latest_frame.fuel_level;
-        let lap_dist_pct = self.latest_frame.lap_dist_pct;
-        let current_lap_fractional = self.get_current_lap_fractional();
-        let laps_to_go = self.laps_to_go();
+        let fuel_after_lap =
+            self.latest_frame.fuel_level - fuel_per_lap * (1.0 - self.lap_progress());
+        let full_laps_after = (fuel_after_lap / fuel_per_lap).max(0.0) as i32;
+        let laps_after = self.get_effective_total_laps() - self.current_lap;
+        if full_laps_after >= laps_after {
+            return (0, 0.0);
+        }
 
-        let fuel_for_current_lap = fuel_per_lap * lap_dist_pct;
-        let fuel_after_current_lap = current_fuel - fuel_for_current_lap;
-        let complete_laps_after_current = (fuel_after_current_lap / fuel_per_lap).floor();
-        let total_laps_on_tank = complete_laps_after_current + (1.0 - lap_dist_pct);
-
-        let pit_lap = if total_laps_on_tank < laps_to_go {
-            (current_lap_fractional + total_laps_on_tank).floor() as i32
-        } else {
-            0
-        };
-
-        let fuel_to_add = if pit_lap > 0 {
-            let laps_after_pit = laps_to_go - total_laps_on_tank;
-            let fuel_needed = (laps_after_pit * fuel_per_lap + extra_liters).max(0.0);
-            fuel_needed.min(fuel_capacity)
-        } else {
-            0.0
-        };
-
-        (pit_lap, fuel_to_add)
+        let laps_after_stop = (laps_after - full_laps_after) as f32;
+        let fuel_at_stop = (fuel_after_lap - full_laps_after as f32 * fuel_per_lap).max(0.0);
+        let fuel_needed = (laps_after_stop * fuel_per_lap + extra_liters).min(fuel_capacity);
+        (
+            self.current_lap + full_laps_after,
+            (fuel_needed - fuel_at_stop).max(0.0),
+        )
     }
 
     // Returns the lap numbers for each strategy: (avg_laps, push_laps, low_laps). AVG can share
     // laps with PUSH and LOW, but PUSH and LOW have no laps in common.
     pub fn get_strategy_lap_assignments(&self, total_laps: i32) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
-        // Get the eligible laps: green, no pit, and not the first lap after a yellow or the start.
-        let mut eligible_laps: Vec<(i32, f32)> = Vec::new();
-
-        for (i, lap) in self.lap_data.iter().enumerate() {
-            if lap.yellow_flag_count > 0 {
-                continue;
-            }
-            if lap.had_pit_activity {
-                continue;
-            }
-            let is_first_green_after_yellow = if i == 0 {
-                true
-            } else {
-                let prev_lap = &self.lap_data[i - 1];
-                prev_lap.yellow_flag_count > 0
-            };
-            if !is_first_green_after_yellow {
-                eligible_laps.push((lap.lap_number, lap.fuel_used));
-            }
-        }
-
-        if eligible_laps.is_empty() {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-
-        // Remove outliers, as the fuel calculations do.
-        let fuel_values: Vec<f32> = eligible_laps.iter().map(|(_, fuel)| *fuel).collect();
-        let filtered_fuel = self.filter_outliers(fuel_values);
-
-        let filtered_laps: Vec<(i32, f32)> = eligible_laps
-            .into_iter()
-            .filter(|(_, fuel)| filtered_fuel.contains(fuel))
-            .collect();
-
+        let filtered_laps = self.get_filtered_fuel_data();
         if filtered_laps.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
@@ -1374,21 +1167,18 @@ impl AppState {
             .collect();
         avg_laps.sort();
 
-        if filtered_laps.is_empty() {
-            return (avg_laps, Vec::new(), Vec::new());
-        }
-
-        // AVG fuel, which is the threshold for PUSH and LOW.
-        let avg_fuel: f32 = avg_laps
-            .iter()
-            .filter_map(|&lap| {
-                filtered_laps
-                    .iter()
-                    .find(|(l, _)| *l == lap)
-                    .map(|(_, f)| f)
-            })
-            .sum::<f32>()
-            / avg_laps.len() as f32;
+        // AVG fuel, which is the threshold for PUSH and LOW. The mean of equal values can round to a
+        // value that no lap gets to, so keep it between the values.
+        let recent_fuel = || {
+            filtered_laps
+                .iter()
+                .rev()
+                .take(avg_lap_count)
+                .map(|(_, fuel)| *fuel)
+        };
+        let lowest = recent_fuel().fold(f32::INFINITY, f32::min);
+        let highest = recent_fuel().fold(f32::NEG_INFINITY, f32::max);
+        let avg_fuel = (recent_fuel().sum::<f32>() / avg_lap_count as f32).clamp(lowest, highest);
 
         // PUSH: laps with fuel >= AVG, sorted by fuel from high to low. Take the first N.
         let mut push_pool: Vec<(i32, f32)> = filtered_laps
@@ -1433,37 +1223,6 @@ impl AppState {
         (avg_laps, push_laps, low_laps)
     }
 
-    // Get the lap numbers used for average calculation (last N green)
-    pub fn get_avg_lap_numbers(&self, total_laps: i32) -> Vec<i32> {
-        let (avg, _, _) = self.get_strategy_lap_assignments(total_laps);
-        avg
-    }
-
-    // Get the lap numbers with top N fuel usage (push laps)
-    pub fn get_push_lap_numbers(&self, total_laps: i32) -> Vec<i32> {
-        let (_, push, _) = self.get_strategy_lap_assignments(total_laps);
-        push
-    }
-
-    // Get the lap numbers with N lowest fuel usage green flag laps
-    // Excludes first green lap after yellow flags or race start, and pit laps
-    pub fn get_low_lap_numbers(&self, total_laps: i32) -> Vec<i32> {
-        let (_, _, low) = self.get_strategy_lap_assignments(total_laps);
-        low
-    }
-
-    // Get the lap number with max fuel usage
-    pub fn get_max_lap_number(&self) -> Option<i32> {
-        self.lap_data
-            .iter()
-            .max_by(|a, b| {
-                a.fuel_used
-                    .partial_cmp(&b.fuel_used)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|lap| lap.lap_number)
-    }
-
     // Get lap numbers where pit stops occurred (first lap of each stint after stint 1)
     pub fn get_pit_stop_laps(&self) -> Vec<i32> {
         self.stints
@@ -1473,44 +1232,22 @@ impl AppState {
             .collect()
     }
 
-    // Returns the fuel data that the calculations use, as (lap_number, fuel_used) tuples for the
-    // display.
+    /// Returns the laps that the calculations use, as (lap_number, fuel_used). These are the green
+    /// laps without a pit stop. They do not include outliers, or a lap after a yellow lap, after the
+    /// start or after a lap that the app did not record.
     pub fn get_filtered_fuel_data(&self) -> Vec<(i32, f32)> {
-        let mut green_laps_with_fuel: Vec<(i32, f32)> = Vec::new();
+        let is_green = |lap: &LapData| lap.yellow_flag_count == 0;
+        let eligible_laps: Vec<(i32, f32)> = self
+            .lap_data
+            .windows(2)
+            .filter(|pair| pair[1].lap_number == pair[0].lap_number + 1)
+            .filter(|pair| is_green(&pair[0]) && is_green(&pair[1]) && !pair[1].had_pit_activity)
+            .map(|pair| (pair[1].lap_number, pair[1].fuel_used))
+            .collect();
 
-        for (i, lap) in self.lap_data.iter().enumerate() {
-            // Only include green flag laps
-            if lap.yellow_flag_count > 0 {
-                continue;
-            }
-
-            // Skip laps with pit activity
-            if lap.had_pit_activity {
-                continue;
-            }
-
-            // Check if this is the first green lap after a yellow or race start
-            let is_first_green_after_yellow = if i == 0 {
-                // First recorded lap (usually lap 2). Skip it, because it is after the race start.
-                true
-            } else {
-                // Check if previous lap was yellow
-                let prev_lap = &self.lap_data[i - 1];
-                prev_lap.yellow_flag_count > 0
-            };
-
-            // Only include if NOT the first green after yellow
-            if !is_first_green_after_yellow {
-                green_laps_with_fuel.push((lap.lap_number, lap.fuel_used));
-            }
-        }
-
-        // Filter outliers
-        let fuel_values: Vec<f32> = green_laps_with_fuel.iter().map(|(_, fuel)| *fuel).collect();
+        let fuel_values: Vec<f32> = eligible_laps.iter().map(|(_, fuel)| *fuel).collect();
         let filtered_fuel = self.filter_outliers(fuel_values);
-
-        // Return only the laps that are left after the outlier filter.
-        green_laps_with_fuel
+        eligible_laps
             .into_iter()
             .filter(|(_, fuel)| filtered_fuel.contains(fuel))
             .collect()
@@ -3675,5 +3412,488 @@ mod tests {
 
         assert_eq!(result.pit_details, [(0, 1.5)]);
         assert!(!result.can_finish);
+    }
+
+    /// The seconds for each lap that `Car` drives.
+    const LAP_SECONDS: f64 = 90.0;
+    const FRAMES_PER_LAP: usize = 100;
+
+    /// A car that sends one frame for each 1% of a lap.
+    struct Car {
+        state: AppState,
+        frame: TelemetryFrame,
+    }
+
+    impl Car {
+        fn new(first_frame: TelemetryFrame) -> Self {
+            let mut state = AppState::new();
+            state.update(first_frame.clone(), 0);
+            Self {
+                state,
+                frame: first_frame,
+            }
+        }
+
+        fn at_lap_1(fuel_level: f32) -> Self {
+            Self::new(TelemetryFrame {
+                lap_current: 1,
+                leader_lap: 1,
+                fuel_level,
+                session_time: 100.0,
+                session_laps_total: 50,
+                ..Default::default()
+            })
+        }
+
+        fn send(&mut self, change: impl FnOnce(&mut TelemetryFrame)) {
+            change(&mut self.frame);
+            self.state.update(self.frame.clone(), 0);
+        }
+
+        /// Drives to the finish line, and starts the next lap.
+        fn finish_lap(&mut self, fuel_per_lap: f32) {
+            let start = (self.frame.lap_dist_pct * FRAMES_PER_LAP as f32).round() as usize;
+            for step in start + 1..=FRAMES_PER_LAP {
+                self.send(|frame| {
+                    frame.session_time += LAP_SECONDS / FRAMES_PER_LAP as f64;
+                    frame.fuel_level -= fuel_per_lap / FRAMES_PER_LAP as f32;
+                    frame.lap_dist_pct = step as f32 / FRAMES_PER_LAP as f32;
+                    if step == FRAMES_PER_LAP {
+                        frame.lap_dist_pct = 0.0;
+                        frame.lap_current += 1;
+                        frame.leader_lap += 1;
+                    }
+                });
+            }
+        }
+
+        fn finish_laps(&mut self, count: usize, fuel_per_lap: f32) {
+            for _ in 0..count {
+                self.finish_lap(fuel_per_lap);
+            }
+        }
+
+        /// Enters the pits, takes `liters` at the fill rate of iRacing, and leaves the pits.
+        fn refuel(&mut self, liters: f32) {
+            const LITERS_PER_FRAME: f32 = 0.04;
+            self.send(|frame| frame.on_pit_road = 1);
+            for _ in 0..(liters / LITERS_PER_FRAME).round() as usize {
+                self.send(|frame| frame.fuel_level += LITERS_PER_FRAME);
+            }
+            self.send(|frame| frame.on_pit_road = 0);
+        }
+
+        fn assert_rates(&self, expected: f32) {
+            for rate in [
+                self.state.avg_fuel_low_pct_of_total(50),
+                self.state.avg_fuel_pct_of_total(50),
+                self.state.avg_fuel_push_pct_of_total(50),
+                self.state.max_fuel_usage(),
+            ] {
+                let rate = rate.expect("the laps give a rate");
+                assert!((rate - expected).abs() < 0.01, "{rate} and not {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_splash_does_not_change_the_rates() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(4, 2.5);
+        car.refuel(1.5);
+        car.finish_laps(2, 2.5);
+
+        car.assert_rates(2.5);
+        let pit_laps: Vec<i32> = car
+            .state
+            .lap_data
+            .iter()
+            .filter(|lap| lap.had_pit_activity)
+            .map(|lap| lap.lap_number)
+            .collect();
+        assert_eq!(pit_laps, [5]);
+        // The pit lap shows the fuel that the car used, and not the change of the level.
+        assert!((car.state.lap_data[4].fuel_used - 2.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_slow_refuel_is_one_stop() {
+        let mut car = Car::at_lap_1(20.0);
+        car.finish_laps(3, 2.5);
+        car.refuel(30.0);
+        car.finish_laps(2, 2.5);
+        car.refuel(4.0);
+        car.finish_laps(2, 2.5);
+
+        assert_eq!(car.state.stints.len(), 3);
+        assert_eq!(car.state.get_pit_stop_laps(), [4, 6]);
+    }
+
+    #[test]
+    fn a_stop_without_fuel_is_a_pit_lap() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(3, 2.5);
+        car.refuel(0.0);
+        car.finish_lap(1.5);
+
+        car.assert_rates(2.5);
+        assert!(car.state.lap_data[3].had_pit_activity);
+        assert_eq!(car.state.stints.len(), 1);
+    }
+
+    #[test]
+    fn a_lap_that_starts_part_way_is_not_recorded() {
+        let mut car = Car::new(TelemetryFrame {
+            lap_current: 20,
+            leader_lap: 20,
+            lap_dist_pct: 0.6,
+            fuel_level: 40.0,
+            ..Default::default()
+        });
+        car.finish_laps(2, 2.5);
+
+        let laps: Vec<i32> = car.state.lap_data.iter().map(|l| l.lap_number).collect();
+        assert_eq!(laps, [21]);
+    }
+
+    #[test]
+    fn missed_laps_are_not_one_lap() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(3, 2.5);
+        // The connection stops for 3 laps, in the middle of lap 7.
+        car.send(|frame| {
+            frame.lap_current = 7;
+            frame.lap_dist_pct = 0.5;
+            frame.fuel_level -= 8.75;
+        });
+        car.finish_laps(2, 2.5);
+
+        let laps: Vec<i32> = car.state.lap_data.iter().map(|l| l.lap_number).collect();
+        assert_eq!(laps, [1, 2, 3, 8]);
+        // The flags of lap 7 are not known, so lap 8 can be the first lap after a yellow.
+        let used: Vec<i32> = car
+            .state
+            .get_filtered_fuel_data()
+            .iter()
+            .map(|(lap, _)| *lap)
+            .collect();
+        assert_eq!(used, [2, 3]);
+    }
+
+    #[test]
+    fn a_reset_on_the_track_is_not_a_full_lap() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(4, 2.5);
+        for step in 1..50 {
+            car.send(|frame| {
+                frame.lap_dist_pct = step as f32 / 100.0;
+                frame.fuel_level -= 0.025;
+            });
+        }
+        // The car goes back to 10% of the lap, but the fuel stays.
+        car.send(|frame| frame.lap_dist_pct = 0.1);
+        car.finish_laps(2, 2.5);
+
+        let laps: Vec<i32> = car.state.lap_data.iter().map(|l| l.lap_number).collect();
+        assert_eq!(laps, [1, 2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn an_empty_seat_does_not_use_fuel() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(4, 2.5);
+        // iRacing reports no fuel while a teammate drives.
+        car.send(|frame| frame.fuel_level = 0.0);
+        car.send(|frame| {
+            frame.lap_current += 1;
+            frame.lap_dist_pct = 0.0;
+        });
+
+        assert_eq!(car.state.lap_data.len(), 4);
+    }
+
+    #[test]
+    fn a_new_server_with_the_same_session_number_is_a_new_session() {
+        let mut car = Car::at_lap_1(40.0);
+        car.finish_laps(4, 2.5);
+        car.send(|frame| {
+            frame.session_time = 5.0;
+            frame.lap_current = 1;
+            frame.fuel_level = 20.0;
+        });
+
+        assert!(car.state.lap_data.is_empty());
+        assert_eq!(car.state.observed_max_fuel, 20.0);
+        assert_eq!(car.state.current_lap, 1);
+    }
+
+    #[test]
+    fn a_different_sub_session_is_a_new_session() {
+        let mut car = Car::at_lap_1(40.0);
+        car.send(|frame| frame.sub_session_id = 7);
+        car.finish_laps(4, 2.5);
+        // The first frames after a connection can have no ID.
+        car.send(|frame| frame.sub_session_id = 0);
+        car.send(|frame| frame.sub_session_id = 7);
+        assert_eq!(car.state.lap_data.len(), 4);
+
+        car.send(|frame| frame.sub_session_id = 0);
+        car.send(|frame| frame.sub_session_id = 8);
+        assert!(car.state.lap_data.is_empty());
+    }
+
+    #[test]
+    fn a_different_track_is_a_new_session() {
+        let mut car = Car::at_lap_1(40.0);
+        car.send(|frame| frame.track_length_meters = 4000.0);
+        car.finish_laps(4, 2.5);
+        car.send(|frame| {
+            frame.session_time += 5000.0;
+            frame.track_length_meters = 2400.0;
+        });
+
+        assert!(car.state.lap_data.is_empty());
+    }
+
+    #[test]
+    fn a_small_start_fill_is_not_a_small_tank() {
+        let car = Car::new(TelemetryFrame {
+            lap_current: 1,
+            fuel_level: 30.0,
+            fuel_max_ltr: 100.0,
+            fuel_capacity: 100.0,
+            ..Default::default()
+        });
+
+        assert_eq!(car.state.get_fuel_capacity(), 100.0);
+    }
+
+    #[test]
+    fn a_larger_fill_corrects_the_tank() {
+        let mut car = Car::new(TelemetryFrame {
+            lap_current: 1,
+            fuel_level: 50.0,
+            fuel_capacity: 120.0,
+            ..Default::default()
+        });
+        car.send(|frame| frame.fuel_level = 118.0);
+
+        assert_eq!(car.state.get_fuel_capacity(), 120.0);
+    }
+
+    /// The mean of equal values can round to a value above or below all of them.
+    #[test]
+    fn equal_laps_give_all_rates() {
+        for fuel_used in (150..400).map(|f| f as f32 / 100.0) {
+            for count in 2..=12 {
+                let mut state = AppState::new();
+                state.latest_frame.session_laps_total = 50;
+                state.lap_data = (1..=count)
+                    .map(|lap_number| LapData {
+                        lap_number,
+                        fuel_used,
+                        green_flag_count: 100,
+                        yellow_flag_count: 0,
+                        had_pit_activity: false,
+                    })
+                    .collect();
+                assert!(
+                    state.max_fuel_usage().is_some()
+                        && state.avg_fuel_low_pct_of_total(50).is_some(),
+                    "{count} laps of {fuel_used}"
+                );
+            }
+        }
+    }
+
+    /// A timed race on lap 10 with the leader at `leader_lap`.
+    fn timed_race(leader_lap: i32, session_time_remain: f64) -> TelemetryFrame {
+        TelemetryFrame {
+            lap_current: 10,
+            leader_lap,
+            fuel_level: 30.0,
+            session_time: 900.0,
+            session_laps_total: 32767,
+            session_laps_remain_ex: 32767,
+            session_time_remain,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_last_lap_of_a_timed_race_has_one_lap_to_go() {
+        let mut car = Car::new(timed_race(10, 0.0));
+        assert_eq!(car.state.get_effective_total_laps(), 10);
+
+        // The leader finished, and the player is on the last lap.
+        car.send(|frame| {
+            frame.leader_lap = 11;
+            frame.session_flags = CHECKERED_FLAG;
+        });
+        assert_eq!(car.state.get_effective_total_laps(), 10);
+    }
+
+    #[test]
+    fn a_lapped_car_drives_fewer_laps_in_a_timed_race() {
+        let mut car = Car::new(timed_race(12, 0.0));
+        car.send(|frame| frame.lap_current = 11);
+        car.send(|frame| frame.leader_lap = 13);
+        assert_eq!(car.state.laps_down, 1);
+        assert_eq!(car.state.get_effective_total_laps(), 12);
+
+        car.send(|frame| frame.session_laps_remain_ex = 5);
+        assert_eq!(car.state.get_effective_total_laps(), 17);
+    }
+
+    #[test]
+    fn a_late_start_of_the_app_uses_the_real_lap_time() {
+        let mut car = Car::new(TelemetryFrame {
+            // The practice ran for 50 minutes before the car joined.
+            session_time: 3000.0,
+            lap_current: 1,
+            leader_lap: 1,
+            ..timed_race(1, 1800.0)
+        });
+        for _ in 0..3 {
+            car.finish_lap(2.5);
+            car.frame.session_time_remain -= LAP_SECONDS;
+        }
+        car.send(|_| ());
+
+        // 1530 s at 90 s for each lap are 17 laps after the 3 laps, and the lap when the time ends.
+        assert_eq!(car.state.get_effective_total_laps(), 21);
+    }
+
+    #[test]
+    fn the_first_lap_uses_the_class_lap_time_and_the_leader_position() {
+        // The time is sufficient for 20.05 laps.
+        for (leader_dist_pct, total_laps) in [(0.9, 21), (0.97, 22)] {
+            let leader =
+                DriverInfo::new(0, "", "", "", 0).with_track_position(1, 1, leader_dist_pct);
+            let mut player = DriverInfo::new(1, "", "", "", 0).with_track_position(2, 1, 0.0);
+            player.class_est_lap_time = 90.0;
+            let car = Car::new(TelemetryFrame {
+                lap_current: 1,
+                player_car_idx: 1,
+                drivers: vec![leader, player],
+                ..timed_race(1, 1804.5)
+            });
+            assert_eq!(car.state.get_effective_total_laps(), total_laps);
+        }
+    }
+
+    #[test]
+    fn a_session_without_a_time_limit_has_no_estimate() {
+        const ONE_WEEK: f64 = 604_800.0;
+        let car = Car::new(timed_race(10, ONE_WEEK));
+        assert_eq!(car.state.get_effective_total_laps(), 30);
+    }
+
+    #[test]
+    fn total_laps_are_not_negative() {
+        let mut state = AppState::new();
+        state.latest_frame.session_laps_total = 2;
+        state.laps_down = 5;
+        assert_eq!(state.get_effective_total_laps(), 0);
+    }
+
+    #[test]
+    fn a_very_short_lap_time_does_not_give_a_huge_lap_count() {
+        let mut state = AppState::new();
+        state.current_lap = 2;
+        state.latest_frame.session_laps_total = NO_LAP_LIMIT;
+        state.latest_frame.session_time = 1e-9;
+        state.latest_frame.session_time_remain = 600.0;
+        assert_eq!(state.get_effective_total_laps(), NO_LAP_LIMIT);
+    }
+
+    #[test]
+    fn laps_down_are_known_from_the_first_frame() {
+        let driver = |car_idx, position, lap, lap_dist_pct| {
+            DriverInfo::new(car_idx, "", "", "", 0).with_track_position(position, lap, lap_dist_pct)
+        };
+        let first_frame = |leader_dist_pct| TelemetryFrame {
+            lap_current: 7,
+            lap_dist_pct: 0.5,
+            leader_lap: 10,
+            player_car_idx: 1,
+            drivers: vec![driver(0, 1, 10, leader_dist_pct), driver(1, 2, 7, 0.5)],
+            ..Default::default()
+        };
+
+        assert_eq!(Car::new(first_frame(0.6)).state.laps_down, 3);
+        assert_eq!(Car::new(first_frame(0.4)).state.laps_down, 2);
+    }
+
+    /// A car on `current_lap` of a race of 50 laps.
+    fn race_50(current_lap: i32, lap_dist_pct: f32, fuel_level: f32) -> AppState {
+        let mut state = AppState::new();
+        state.current_lap = current_lap;
+        state.latest_frame.session_laps_total = 50;
+        state.latest_frame.lap_dist_pct = lap_dist_pct;
+        state.latest_frame.fuel_level = fuel_level;
+        state
+    }
+
+    #[test]
+    fn a_fill_counts_the_fuel_that_is_left() {
+        // The car stops after lap 11 with 1.5 L. Then 39 laps need 78 L.
+        let state = race_50(10, 0.5, 4.5);
+        assert_eq!(state.calculate_pit_strategy(2.0, 100.0, 0.5), (11, 77.0));
+        // A full tank has space for 58.5 L.
+        assert_eq!(state.calculate_pit_strategy(2.0, 60.0, 0.5), (11, 58.5));
+    }
+
+    #[test]
+    fn a_stop_with_too_little_fuel_is_at_the_end_of_this_lap() {
+        for lap in [1, 10] {
+            let state = race_50(lap, 0.75, 0.25);
+            let fuel = (50 - lap) as f32 * 2.0;
+            assert_eq!(state.calculate_pit_strategy(2.0, 100.0, 0.0), (lap, fuel));
+        }
+    }
+
+    #[test]
+    fn the_stop_lap_does_not_change_in_a_lap() {
+        for lap_dist_pct in (0..1000).map(|p| p as f32 / 1000.0) {
+            for lap in 1..40 {
+                let fuel = 2.0 * (1.0 - lap_dist_pct) + 7.0;
+                let state = race_50(lap, lap_dist_pct, fuel);
+                let (pit_lap, _) = state.calculate_pit_strategy(2.0, 100.0, 0.0);
+                assert_eq!(pit_lap, lap + 3, "position {lap_dist_pct}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_simulation_has_the_same_first_stop() {
+        for step in 0..400 {
+            let lap_dist_pct = step as f32 / 400.0 + 0.0011;
+            let fuel = 0.1 + step as f32 * 0.137;
+            let state = race_50(10, lap_dist_pct, fuel);
+            let (pit_lap, _) = state.calculate_pit_strategy(2.13, 60.0, 0.0);
+            let position = state.get_current_lap_fractional();
+            let simulation = simulate_race_strategy(fuel, position, 50, 2.13, 60.0);
+            assert_eq!(
+                simulation.pit_details[0].0, pit_lap,
+                "{fuel} L at {position}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_fuel_for_the_last_lap_cannot_finish() {
+        let result = simulate_race_strategy(1.0, 49.25, 50, 2.0, 60.0);
+
+        assert!(!result.can_finish);
+        assert_eq!(result.num_stops, 0);
+        assert_eq!(result.fuel_margin, -0.5);
+        assert_eq!(result.pit_details, []);
+    }
+
+    #[test]
+    fn a_position_outside_the_lap_is_at_its_end() {
+        assert_eq!(race_50(5, -1.0, 10.0).get_current_lap_fractional(), 4.0);
+        assert_eq!(race_50(5, 1.2, 10.0).get_current_lap_fractional(), 5.0);
     }
 }

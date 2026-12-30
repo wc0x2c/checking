@@ -129,13 +129,15 @@ fn is_full_lap(lap: &[Sample]) -> bool {
     let (Some(start), Some(samples_after_end)) = (start, samples_after_end) else {
         return false;
     };
-    let Some(line_to_line) = lap.get(start..lap.len() - samples_after_end) else {
+    // In a very short lap, the sample at the start can come after the sample at the end.
+    let end = lap.len() - samples_after_end;
+    if start >= end {
         return false;
-    };
+    }
 
     lap.iter()
         .all(|sample| sample.is_on_track && !sample.is_on_pit_road)
-        && line_to_line
+        && lap[start..end]
             .windows(2)
             .all(|pair| (pair[1].lap_fraction - pair[0].lap_fraction).abs() <= MAX_FRACTION_STEP)
 }
@@ -288,6 +290,16 @@ mod tests {
         drive(&mut samples, 0, 20, LAP_SAMPLES, 95.0);
         drive(&mut samples, 1, 0, LAP_SAMPLES, 95.0);
         drive(&mut samples, 2, 0, LAP_SAMPLES / 2, 95.0);
+
+        assert_eq!(lap_numbers(samples), [1]);
+    }
+
+    #[test]
+    fn drops_a_lap_of_two_samples_at_the_line() {
+        let mut samples = drive_laps(&[95.0]);
+        drive(&mut samples, 2, LAP_SAMPLES - 1, LAP_SAMPLES, 95.0);
+        drive(&mut samples, 2, 0, 1, 95.0);
+        drive(&mut samples, 3, 1, LAP_SAMPLES / 2, 95.0);
 
         assert_eq!(lap_numbers(samples), [1]);
     }

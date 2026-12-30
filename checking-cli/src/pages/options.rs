@@ -274,7 +274,7 @@ impl OptionsPage {
             .gap(px(16.0))
             .child(heading("Options", 24.0, WHITE))
             .child(text(
-                "Configure overlay windows and display settings.",
+                "Set the overlay windows and the fuel strategy. The app saves each change immediately.",
                 14.0,
                 GRAY,
             ))
@@ -295,7 +295,7 @@ impl OptionsPage {
                         cx,
                     ))
                     .child(note(
-                        "Configure how many seconds of pedal input history to display",
+                        "The number of seconds of pedal inputs that the graph shows.",
                     )),
             ))
             .child(self.render_weight_jacker(config, window, cx))
@@ -307,13 +307,20 @@ impl OptionsPage {
         let locked = config.locked;
         let model = self.model.clone();
         let lock_button = Button::new("lock")
-            .label(if locked { "Locked" } else { "Unlocked" })
-            .text_color(if locked { LOCKED_COLOR } else { UNLOCKED_COLOR })
+            .label(if locked { "Unlock" } else { "Lock" })
             .on_click(move |_, _, cx| model.update(cx, |model, cx| model.set_locked(!locked, cx)));
         let lock_note = if locked {
-            note("(Overlays cannot be moved or resized)")
+            text(
+                "Locked. You cannot move or resize the overlays.",
+                12.0,
+                LOCKED_COLOR,
+            )
         } else {
-            text("(Overlays can be moved and resized)", 12.0, UNLOCKED_COLOR).italic()
+            text(
+                "Unlocked. Drag an overlay to move it.",
+                12.0,
+                UNLOCKED_COLOR,
+            )
         };
 
         let checkboxes = OverlayKind::ALL.iter().enumerate().map(|(i, &kind)| {
@@ -344,13 +351,18 @@ impl OptionsPage {
                 .flex_col()
                 .gap(px(8.0))
                 .child(heading("Overlay Windows", 18.0, LIGHT_BLUE))
-                .child(text("Enable or disable overlay windows:", 13.0, LIGHT_GRAY))
+                .child(text(
+                    "An overlay is a small window on top of the game. Run iRacing in a window or \
+                     borderless, because an overlay does not show on top of a full-screen game.",
+                    13.0,
+                    LIGHT_GRAY,
+                ))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(heading("Overlay Position:", 15.0, WHITE))
+                        .child(heading("Overlay Positions:", 15.0, WHITE))
                         .child(lock_button)
                         .child(lock_note),
                 )
@@ -363,9 +375,9 @@ impl OptionsPage {
                 )
                 .children(checkboxes)
                 .child(
-                    div().child(
+                    div().flex().child(
                         Button::new("reset-positions")
-                            .label("Reset All Positions to Default")
+                            .label("Reset All Positions and Sizes")
                             .on_click(move |_, _, cx| {
                                 model.update(cx, |model, cx| model.reset_positions(cx))
                             }),
@@ -386,17 +398,17 @@ impl OptionsPage {
                 .flex_col()
                 .gap(px(12.0))
                 .child(heading("Fuel Strategy", 18.0, LIGHT_BLUE))
-                .child(text("Configure fuel calculation settings:", 13.0, LIGHT_GRAY))
+                .child(text("These settings change all fuel values in the app.", 13.0, LIGHT_GRAY))
                 .child(self.row("Fuel Reserve:", Setting::ExtraLiters, config, window, cx))
                 .child(note(
-                    "Fuel kept in hand on top of what the race needs. Every fuel-to-add and pit figure in \
-                     the app includes it, so a larger reserve makes the app ask for more fuel and call you \
-                     in earlier. 0.5 L is about a fifth of a lap in most cars.",
+                    "Fuel to keep in the car at the finish. The Fuel to Add values and the pit window \
+                     include it, so a larger reserve gives more fuel to add.",
                 ))
                 .child(self.row("Fuel Tank %:", Setting::FuelTankPct, config, window, cx))
                 .child(note(
-                    "Set the fuel tank size as a percentage of the maximum. Leave it at 100% to use the \
-                     tank capacity from telemetry.",
+                    "The part of the tank that the race lets you fill. At 100%, the app uses the tank \
+                     capacity from telemetry. The app does not save this value, so set it again \
+                     after each start.",
                 )),
         )
     }
@@ -436,8 +448,8 @@ impl OptionsPage {
                     "Minimap Mode:",
                     RadioGroup::vertical("minimap-mode")
                         .selected_index(Some(mode_index))
-                        .child(Radio::new("minimap-relative").label("Relative (Player Centered)"))
-                        .child(Radio::new("minimap-absolute").label("Absolute (S/F Centered)"))
+                        .child(Radio::new("minimap-relative").label("Relative (your car in the center)"))
+                        .child(Radio::new("minimap-absolute").label("Absolute (start/finish line in the center)"))
                         .on_click(move |index: &usize, _, cx| {
                             let mode = if *index == 0 {
                                 MinimapMode::Relative
@@ -458,7 +470,7 @@ impl OptionsPage {
                 ))
                 .child(div().h(px(1.0)).bg(Color::gray(60)))
                 .child(self.render_driver_list(DriverList::Buddy, config))
-                .child(note("(You can also edit overlay_config.toml directly)"))
+                .child(note("You can also edit the lists in overlay_config.toml. Close the app first, because it writes the file."))
                 .child(div().h(px(1.0)).bg(Color::gray(60)))
                 .child(self.render_driver_list(DriverList::Warning, config)),
         )
@@ -468,7 +480,7 @@ impl OptionsPage {
         let (title, description, empty, names, color, input) = match list {
             DriverList::Buddy => (
                 "Buddy List",
-                "Highlight friends in the relative overlay by adding their names below:",
+                "The relative overlay highlights these drivers in green. Type the name as iRacing shows it.",
                 "No buddies added yet",
                 &config.relative.buddy_list,
                 UNLOCKED_COLOR,
@@ -476,8 +488,8 @@ impl OptionsPage {
             ),
             DriverList::Warning => (
                 "⚠ Warning List",
-                "Highlight dangerous drivers in the relative overlay by adding their names below:",
-                "No warnings added yet",
+                "The relative overlay highlights these drivers in red. Type the name as iRacing shows it.",
+                "No drivers added yet",
                 &config.relative.warning_list,
                 LOCKED_COLOR,
                 &self.warning_input,
@@ -566,7 +578,7 @@ impl OptionsPage {
                 .child(note(
                     "One press of a wheel button sends the up or down arrow key the set number of times. \
                      The joystick and button numbers are the same as in AutoHotkey and Pulover Macro \
-                     Creator: 2Joy8 is joystick 2, button 8. The keys go to the window that has the focus. \
+                     Creator: 2Joy8 is joystick 2, button 8. The app sends the keys only while iRacing has the focus. \
                      This works only on Windows.",
                 )),
         )
@@ -583,39 +595,37 @@ impl OptionsPage {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .child(heading("Overlay Dimensions", 18.0, LIGHT_BLUE))
+            .child(heading("Overlay Sizes", 18.0, LIGHT_BLUE))
             .child(if locked {
                 text(
-                    "⚠ Unlock overlays above to adjust dimensions",
+                    "⚠ Unlock the overlays at the top of this page to change the sizes",
                     13.0,
                     CAUTION_TEXT_COLOR,
                 )
             } else {
                 text(
-                    "Adjust the width and height of each overlay window:",
+                    "Set the width and the height, or drag the corner of the overlay.",
                     13.0,
                     LIGHT_GRAY,
                 )
             })
             .child(note(
-                "Note: The Laps Remaining, Fuel to Add and Laps Left overlays take the size of \
-                 their cards.",
+                "The Laps Remaining, Fuel to Add and Laps Left overlays have a fixed size.",
             ));
 
-        for (name, kind, width, height) in [
+        for (kind, width, height) in [
             (
-                "Relative",
                 OverlayKind::Relative,
                 Setting::RelativeWidth,
                 Setting::RelativeHeight,
             ),
             (
-                "Pedal Input",
                 OverlayKind::Pedal,
                 Setting::PedalWidth,
                 Setting::PedalHeight,
             ),
         ] {
+            let name = kind.title();
             let model = self.model.clone();
             let defaults = kind.window_config(&OverlayConfig::default()).clone();
             section = section
@@ -650,11 +660,6 @@ impl OptionsPage {
                     "Height:",
                     self.slider(height, config, locked, window, cx),
                 ));
-        }
-        if !locked {
-            section = section.child(note(
-                "Tip: You can also drag the corner of an unlocked overlay to resize it",
-            ));
         }
         ui::section(section)
     }
@@ -715,7 +720,7 @@ fn render_config_location() -> impl IntoElement {
                 LIGHT_GRAY,
             ))
             .child(
-                div().child(
+                div().flex().child(
                     Button::new("open-config")
                         .label("Open Config Folder")
                         .on_click(move |_, _, _| {

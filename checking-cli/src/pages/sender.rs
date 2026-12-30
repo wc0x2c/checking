@@ -123,6 +123,10 @@ pub fn render(state: &SenderState) -> impl IntoElement {
         .child(panel("Configuration").child(key_value(
             "Target Address:",
             num(state.target_address.clone(), 14.0, WHITE),
+        )).child(text(
+            "To show the telemetry on a second PC, start checking on both PCs. On the iRacing PC, set sender_target in overlay_config.toml to the address of the second PC, for example \"192.168.1.20:5555\". Then start the app again.",
+            13.0,
+            LIGHT_GRAY,
         )))
         .child(render_details(state))
         .child(

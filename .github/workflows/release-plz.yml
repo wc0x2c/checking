@@ -25,6 +25,9 @@ jobs:
           persist-credentials: false
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup show
+      # `cargo publish` builds each crate before the upload.
+      - name: Install the libraries that the GUI links
+        run: sudo apt-get update && sudo apt-get install --yes libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Run release-plz
         id: release-plz
         uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144

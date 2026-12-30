@@ -44,7 +44,7 @@ pub struct StrategyOutcome {
 /// The lap range for a stop, in which the car does not run out of fuel and does not need an extra
 /// splash. This shows the difference between "pit now" and "you have a window of five laps, so use
 /// the caution if it occurs".
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PitWindow {
     /// First useful lap for the stop. A refuel before this lap wastes tank capacity, because the
     /// tank cannot hold enough fuel to get to the end.
@@ -139,16 +139,16 @@ pub fn evaluate_rate(
     }
 }
 
-/// Number of stops at a given rate. Nothing else is included.
-fn stops_at(state: &AppState, fuel_per_lap: f32, capacity: f32) -> i32 {
-    checking_fuel::simulate_race_strategy(
+/// Number of stops at a given rate, or `None` if the car cannot finish at this rate.
+fn stops_at(state: &AppState, fuel_per_lap: f32, capacity: f32) -> Option<i32> {
+    let result = checking_fuel::simulate_race_strategy(
         state.latest_frame.fuel_level,
         state.get_current_lap_fractional(),
         state.get_effective_total_laps(),
         fuel_per_lap,
         capacity,
-    )
-    .num_stops
+    );
+    result.can_finish.then_some(result.num_stops)
 }
 
 /// Finds the highest fuel per lap that still gives `target_stops`, with a binary search on the
@@ -165,19 +165,22 @@ fn max_rate_for_stops(
     capacity: f32,
     upper: f32,
 ) -> Option<f32> {
+    let keeps_stops =
+        |rate: f32| stops_at(state, rate, capacity).is_some_and(|stops| stops <= target_stops);
+
     // A rate that is low enough to be useful must give the target.
     let mut lo = MIN_RATE;
-    if stops_at(state, lo, capacity) > target_stops {
+    if !keeps_stops(lo) {
         return None;
     }
     let mut hi = upper;
-    if stops_at(state, hi, capacity) <= target_stops {
+    if keeps_stops(hi) {
         return Some(hi);
     }
 
     for _ in 0..40 {
         let mid = 0.5 * (lo + hi);
-        if stops_at(state, mid, capacity) <= target_stops {
+        if keeps_stops(mid) {
             lo = mid;
         } else {
             hi = mid;
@@ -208,7 +211,7 @@ pub fn compute_max_sustainable(
     if reference < MIN_RATE {
         return None;
     }
-    let stops = stops_at(state, reference, capacity);
+    let stops = stops_at(state, reference, capacity)?;
 
     // The search goes up to two times the reference. This is much higher than any real push lap, so
     // the range always contains the real answer. The bisection gets to the step edge for all upper
@@ -242,11 +245,10 @@ pub(crate) fn drivable_rate(reference: f32, push: Option<f32>) -> f32 {
 
 /// The lap range for one stop.
 ///
-/// Latest: the lap on which the fuel runs out. Earliest: the first lap from which a full tank is
-/// sufficient for the remaining distance. A stop before that lap fills a tank that cannot hold
-/// sufficient fuel, so a second stop is necessary. This is useful only when there is one stop from
-/// here. Races with more than one stop return `None`, and the pit details of the simulation
-/// describe them.
+/// Latest: the lap on which the fuel runs out, or the current lap if the fuel does not last to its
+/// end. Earliest: the first lap from which a full tank is sufficient for the remaining distance. A
+/// stop before that lap adds a second stop. If the race needs more than one stop from here, the
+/// window opens at the end of the current lap. Returns `None` when no stop is necessary.
 pub fn compute_pit_window(
     state: &AppState,
     reference: f32,
@@ -264,23 +266,20 @@ pub fn compute_pit_window(
     if laps_on_fuel >= laps_to_go {
         return None; // No stop needed at this rate.
     }
-    let latest = (current + laps_on_fuel).floor() as i32;
+    let next_stop = current.ceil() as i32;
+    let latest = ((current + laps_on_fuel).floor() as i32).max(next_stop);
 
     // Number of laps for a full tank, minus the safety margin.
-    let laps_on_full = ((capacity - extra_liters).max(0.0) / reference).floor();
-    let total_laps = state.get_effective_total_laps();
+    let laps_on_full = ((capacity - extra_liters).max(0.0) / reference) as i32;
 
-    // First useful lap for the stop. If one more tank can finish the race, a stop before this point
-    // wastes capacity that the tank cannot hold. Thus the window opens where a full refuel gets
-    // exactly to the flag. If the race is longer than one more tank, more stops are necessary, and
-    // each lap up to the dry lap is a valid stop. Then the window opens now.
-    let one_more_tank_finishes = laps_on_full >= laps_to_go;
-    let earliest = if one_more_tank_finishes {
-        ((total_laps as f32 - laps_on_full).ceil() as i32).max(current.ceil() as i32)
+    // The first lap from which one full tank gets to the flag. If the car cannot get there, more
+    // stops are necessary, and each lap up to the dry lap is a valid stop.
+    let one_stop_lap = state.get_effective_total_laps() - laps_on_full;
+    let earliest = if one_stop_lap <= latest {
+        one_stop_lap.max(next_stop)
     } else {
-        current.ceil() as i32
+        next_stop
     };
-    let earliest = earliest.min(latest);
 
     Some(PitWindow {
         earliest_lap: earliest,
@@ -435,10 +434,10 @@ mod tests {
 
         let budget = compute_max_sustainable(&state, reference, rates.push, CAP)
             .expect("a running session has a stop count to hold");
-        let stops = stops_at(&state, reference, CAP);
+        let stops = stops_at(&state, reference, CAP).unwrap();
 
         // In both branches, the reported rate must keep the stop count.
-        assert_eq!(stops_at(&state, budget.fuel_per_lap, CAP), stops);
+        assert_eq!(stops_at(&state, budget.fuel_per_lap, CAP), Some(stops));
 
         if budget.unconstrained {
             // Limited: the rate is the drivable limit and not the step edge, so a higher rate does
@@ -457,7 +456,7 @@ mod tests {
         } else {
             // Not limited: this is the edge, so a rate just above it costs a stop.
             assert!(
-                stops_at(&state, budget.fuel_per_lap * 1.02, CAP) > stops,
+                stops_at(&state, budget.fuel_per_lap * 1.02, CAP).is_none_or(|more| more > stops),
                 "{:.4} should be the highest rate holding {} stops",
                 budget.fuel_per_lap,
                 stops,
@@ -581,6 +580,58 @@ mod tests {
         }
     }
 
+    /// A race of 40 laps with 42 L and 2.5 L/lap. A full tank of 60 L is sufficient for 23 laps.
+    fn window_at(lap: i32, lap_dist_pct: f32, fuel_level: f32) -> PitWindow {
+        let mut state = Scenario::MidRace.build();
+        state.current_lap = lap;
+        state.latest_frame.lap_dist_pct = lap_dist_pct;
+        state.latest_frame.fuel_level = fuel_level;
+        compute_pit_window(&state, 2.5, CAP, MARGIN).unwrap()
+    }
+
+    #[test]
+    fn the_window_opens_when_one_tank_gets_to_the_flag() {
+        let expected = PitWindow {
+            earliest_lap: 17,
+            latest_lap: 28,
+        };
+        assert_eq!(window_at(12, 0.35, 42.0), expected);
+    }
+
+    #[test]
+    fn the_window_is_not_behind_the_car() {
+        let expected = PitWindow {
+            earliest_lap: 12,
+            latest_lap: 12,
+        };
+        assert_eq!(window_at(12, 0.35, 0.5), expected);
+    }
+
+    #[test]
+    fn no_budget_when_the_reference_cannot_finish() {
+        let mut state = Scenario::MidRace.build();
+        assert_eq!(compute_max_sustainable(&state, 2.5, None, 2.0), None);
+
+        // The last lap needs 1.25 L, and there is no stop before the flag.
+        state.current_lap = 40;
+        state.latest_frame.lap_dist_pct = 0.5;
+        state.latest_frame.fuel_level = 1.0;
+        assert_eq!(compute_max_sustainable(&state, 2.5, None, CAP), None);
+    }
+
+    /// On the last lap there is no later stop, so the budget is the fuel in the car.
+    #[test]
+    fn the_budget_of_the_last_lap_is_the_fuel_in_the_car() {
+        let mut state = Scenario::MidRace.build();
+        state.current_lap = 40;
+        state.latest_frame.lap_dist_pct = 0.5;
+        state.latest_frame.fuel_level = 1.3;
+
+        let budget = compute_max_sustainable(&state, 2.5, None, CAP).unwrap();
+        assert!((budget.fuel_per_lap - 2.6).abs() < 0.001, "{budget:?}");
+        assert!(!budget.unconstrained);
+    }
+
     #[test]
     fn outcomes_are_ordered_by_consumption() {
         let state = Scenario::MidRace.build();
@@ -625,7 +676,7 @@ mod tests {
             now.fuel_level = first.fuel_level - driven * reference;
             state.current_lap = now.lap_current;
             let budget = compute_max_sustainable(&state, reference, rates.push, CAP).unwrap();
-            frames.push((stops_at(&state, reference, CAP), budget));
+            frames.push((stops_at(&state, reference, CAP).unwrap(), budget));
         }
         frames
     }

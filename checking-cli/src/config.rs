@@ -1,44 +1,48 @@
 use crate::arb::ArbConfig;
+use crate::overlay::OverlayKind;
 use crate::weight_jacker::WeightJackerConfig;
+use anyhow::Context as _;
+use checking_fuel::{MAX_CAR_LENGTH_M, MIN_CAR_LENGTH_M};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+
+const DEFAULT_PORT: u16 = 5555;
+
+/// The largest position or size of an overlay. It is more than the width of four 4K screens.
+const MAX_COORDINATE: f32 = 20_000.0;
+/// The same limits as the resize corner and the sliders, or wider.
+const MIN_WINDOW_SIZE: f32 = 20.0;
+const MAX_CARS: usize = 64;
+/// The app keeps the pedal inputs for 60 seconds.
+const MAX_PEDAL_HISTORY_SECONDS: f32 = 60.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OverlayConfig {
-    #[serde(default)]
     pub laps_remaining: OverlayWindowConfig,
-    #[serde(default)]
     pub fuel_to_add: OverlayWindowConfig,
-    #[serde(default)]
     pub avg_laps_left: OverlayWindowConfig,
-    #[serde(default)]
     pub push_laps_left: OverlayWindowConfig,
-    #[serde(default)]
     pub low_laps_left: OverlayWindowConfig,
-    #[serde(default)]
     pub max_laps_left: OverlayWindowConfig,
-    #[serde(default)]
     pub relative: RelativeOverlayConfig,
-    #[serde(default)]
     pub pedal: PedalOverlayConfig,
-    #[serde(default)]
     pub radar_left: OverlayWindowConfig,
-    #[serde(default)]
     pub radar_right: OverlayWindowConfig,
-    #[serde(default)]
     pub radar: RadarOverlayConfig,
-    #[serde(default)]
     pub weight_jacker: WeightJackerConfig,
-    #[serde(default)]
     pub arb: ArbConfig,
-    #[serde(default)]
     pub locked: bool,
-    #[serde(default = "default_extra_liters")]
     pub extra_liters: f32,
     /// The folder with the `.ibt` files. `None` is the default folder of iRacing.
-    #[serde(default)]
     pub telemetry_folder: Option<PathBuf>,
+    /// The `IP address:port` where the GUI waits for a sender.
+    pub listen_address: String,
+    /// The `host:port` of the GUI that gets the telemetry of this PC. It can be on a second PC.
+    pub sender_target: String,
+    /// The app does not save this value.
     #[serde(skip)]
     pub fuel_tank_pct: Option<f32>,
 }
@@ -48,26 +52,20 @@ fn default_extra_liters() -> f32 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RelativeOverlayConfig {
-    #[serde(default)]
     pub window: OverlayWindowConfig,
-    #[serde(default)]
     pub show_minimap: bool,
-    #[serde(default)]
     pub minimap_mode: MinimapMode,
-    #[serde(default = "default_num_positions")]
     pub num_positions: usize,
-    #[serde(default)]
     pub buddy_list: Vec<String>,
-    #[serde(default)]
     pub warning_list: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PedalOverlayConfig {
-    #[serde(default)]
     pub window: OverlayWindowConfig,
-    #[serde(default = "default_pedal_history_seconds")]
     pub history_seconds: f32,
 }
 
@@ -78,12 +76,11 @@ fn default_pedal_history_seconds() -> f32 {
 /// Settings for the radar indicators that both sides use. The window position
 /// and size for each side are in `radar_left` and `radar_right`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RadarOverlayConfig {
     /// Distance in metres in front of and behind the car that the strip shows.
-    #[serde(default = "default_radar_range_m")]
     pub range_m: f32,
     /// Car length to use until the app learns the length for the car class.
-    #[serde(default = "default_radar_fallback_car_length_m")]
     pub fallback_car_length_m: f32,
 }
 
@@ -123,7 +120,7 @@ impl Default for RelativeOverlayConfig {
                 x: 750.0,
                 y: 300.0,
                 width: 400.0,
-                height: 600.0,
+                height: 330.0,
             },
             show_minimap: true,
             minimap_mode: MinimapMode::Relative,
@@ -150,6 +147,7 @@ impl Default for PedalOverlayConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct OverlayWindowConfig {
     pub enabled: bool,
     pub x: f32,
@@ -225,6 +223,8 @@ impl Default for OverlayConfig {
             locked: true, // The windows cannot move until you unlock them.
             extra_liters: default_extra_liters(),
             telemetry_folder: None,
+            listen_address: format!("0.0.0.0:{DEFAULT_PORT}"),
+            sender_target: format!("127.0.0.1:{DEFAULT_PORT}"),
             fuel_tank_pct: None,
         }
     }
@@ -256,26 +256,132 @@ impl OverlayConfig {
                 .join("checking")
         };
 
-        fs::create_dir_all(&config_dir).ok();
-
         config_dir.join("overlay_config.toml")
     }
 
-    pub fn load() -> Self {
-        let path = Self::config_path();
-
-        if let Ok(contents) = fs::read_to_string(&path) {
-            toml::from_str(&contents).unwrap_or_default()
-        } else {
-            Self::default()
+    /// Reads the config file. A file that does not exist gives the defaults.
+    ///
+    /// A file that is not valid also gives the defaults, with a problem to show to the user. The
+    /// next save replaces that file, so this function first copies it.
+    pub fn load(path: &Path) -> LoadedConfig {
+        let error = match fs::read_to_string(path) {
+            Ok(contents) => match toml::from_str::<Self>(&contents) {
+                Ok(mut config) => {
+                    config.replace_bad_values();
+                    return LoadedConfig {
+                        config,
+                        problem: None,
+                    };
+                }
+                Err(e) => e.to_string(),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return LoadedConfig {
+                    config: Self::default(),
+                    problem: None,
+                };
+            }
+            Err(e) => e.to_string(),
+        };
+        let backup = path.with_extension("invalid.toml");
+        let copy_result = match fs::copy(path, &backup) {
+            Ok(_) => format!("A copy of the file is in {}.", backup.display()),
+            Err(e) => format!(
+                "The app could not copy the file ({e}). Copy it before you change a setting, \
+                 because the app then replaces it."
+            ),
+        };
+        LoadedConfig {
+            config: Self::default(),
+            problem: Some(format!(
+                "Cannot read the settings in {}, so the app uses the defaults. {copy_result} \
+                 The error is: {error}",
+                path.display()
+            )),
         }
     }
 
-    pub fn save(&self) -> anyhow::Result<()> {
-        let path = Self::config_path();
+    /// Writes the config file. If the write fails, the old file stays complete.
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let contents = toml::to_string_pretty(self)?;
-        fs::write(path, contents)?;
-        Ok(())
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder)
+                .with_context(|| format!("Cannot make the folder {}", folder.display()))?;
+        }
+        // Two copies of the app must not write to the same temporary file.
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        let result = fs::File::create(&temporary)
+            .and_then(|mut file| {
+                file.write_all(contents.as_bytes())?;
+                file.sync_all()
+            })
+            .and_then(|()| fs::rename(&temporary, path));
+        if result.is_err() {
+            fs::remove_file(&temporary).ok();
+        }
+        result.with_context(|| format!("Cannot write {}", path.display()))
+    }
+
+    /// Replaces values that a user can put in the file but that the app cannot use.
+    fn replace_bad_values(&mut self) {
+        let defaults = Self::default();
+        for kind in OverlayKind::ALL {
+            let default_window = kind.window_config(&defaults);
+            kind.window_config_mut(self)
+                .replace_bad_values(default_window);
+        }
+        self.relative.num_positions = self.relative.num_positions.clamp(1, MAX_CARS);
+        self.pedal.history_seconds =
+            finite_or(self.pedal.history_seconds, defaults.pedal.history_seconds)
+                .clamp(1.0, MAX_PEDAL_HISTORY_SECONDS);
+        self.radar.range_m =
+            finite_or(self.radar.range_m, defaults.radar.range_m).clamp(1.0, 100.0);
+        self.radar.fallback_car_length_m = finite_or(
+            self.radar.fallback_car_length_m,
+            defaults.radar.fallback_car_length_m,
+        )
+        .clamp(MIN_CAR_LENGTH_M, MAX_CAR_LENGTH_M);
+        self.extra_liters = finite_or(self.extra_liters, defaults.extra_liters).clamp(0.0, 100.0);
+
+        self.listen_address = with_port(&self.listen_address, &defaults.listen_address);
+        self.sender_target = with_port(&self.sender_target, &defaults.sender_target);
+    }
+}
+
+/// The result of [`OverlayConfig::load`].
+#[derive(Debug)]
+pub struct LoadedConfig {
+    pub config: OverlayConfig,
+    /// A message for the user, if the file was not readable.
+    pub problem: Option<String>,
+}
+
+impl OverlayWindowConfig {
+    fn replace_bad_values(&mut self, defaults: &Self) {
+        let position =
+            |value, default| finite_or(value, default).clamp(-MAX_COORDINATE, MAX_COORDINATE);
+        let size =
+            |value, default| finite_or(value, default).clamp(MIN_WINDOW_SIZE, MAX_COORDINATE);
+        self.x = position(self.x, defaults.x);
+        self.y = position(self.y, defaults.y);
+        self.width = size(self.width, defaults.width);
+        self.height = size(self.height, defaults.height);
+    }
+}
+
+fn finite_or(value: f32, default: f32) -> f32 {
+    if value.is_finite() { value } else { default }
+}
+
+/// Adds the default port to an address without one. An empty address becomes the default.
+fn with_port(address: &str, default: &str) -> String {
+    let address = address.trim();
+    if address.is_empty() {
+        default.to_owned()
+    } else if address.contains(':') {
+        address.to_owned()
+    } else {
+        format!("{address}:{DEFAULT_PORT}")
     }
 }
 
@@ -356,5 +462,120 @@ height = 120.0
 
         assert_eq!(parsed.radar.range_m, 10.0);
         assert_eq!(parsed.radar.fallback_car_length_m, 5.2);
+    }
+
+    #[test]
+    fn missing_sections_get_the_defaults_of_their_overlay() {
+        let cfg: OverlayConfig =
+            toml::from_str("[relative]\nnum_positions = 5\n").expect("the config is valid");
+        let defaults = OverlayConfig::default();
+        assert!(cfg.locked);
+        assert!(cfg.relative.show_minimap);
+        assert_eq!(cfg.relative.window.x, defaults.relative.window.x);
+        assert_eq!(cfg.radar_right.x, defaults.radar_right.x);
+        assert_eq!(cfg.pedal.window.y, defaults.pedal.window.y);
+        assert_eq!(cfg.sender_target, "127.0.0.1:5555");
+    }
+
+    #[test]
+    fn a_save_can_be_loaded() {
+        let folder = TestFolder::new("save");
+        let path = folder.0.join("new folder/config.toml");
+        let mut cfg = OverlayConfig::default();
+        cfg.save(&path).expect("the first save");
+        cfg.relative.buddy_list = vec!["Ann".to_owned()];
+        cfg.sender_target = "10.0.0.2:6000".to_owned();
+        cfg.save(&path).expect("the second save");
+
+        let loaded = OverlayConfig::load(&path);
+        assert_eq!(loaded.problem, None);
+        assert_eq!(loaded.config.relative.buddy_list, ["Ann"]);
+        assert_eq!(loaded.config.sender_target, "10.0.0.2:6000");
+        let files = fs::read_dir(path.parent().expect("a folder")).expect("list");
+        assert_eq!(files.count(), 1, "a temporary file is left");
+    }
+
+    #[test]
+    fn a_missing_file_is_not_a_problem() {
+        let folder = TestFolder::new("missing");
+        let loaded = OverlayConfig::load(&folder.0.join("config.toml"));
+        assert_eq!(loaded.problem, None);
+    }
+
+    #[test]
+    fn an_invalid_file_is_copied_before_a_save_replaces_it() {
+        let folder = TestFolder::new("invalid");
+        let path = folder.0.join("config.toml");
+        // The second file is UTF-16, which Notepad can write.
+        for contents in [&b"extra_liters = oops"[..], b"\xFF\xFEl\0"] {
+            fs::write(&path, contents).expect("write");
+            let loaded = OverlayConfig::load(&path);
+            let problem = loaded.problem.expect("a problem");
+            assert!(problem.contains("config.invalid.toml"), "{problem}");
+            loaded.config.save(&path).expect("save");
+            let copy = fs::read(folder.0.join("config.invalid.toml")).expect("the copy");
+            assert_eq!(copy, contents);
+        }
+    }
+
+    #[test]
+    fn bad_values_are_replaced() {
+        let folder = TestFolder::new("bad-values");
+        let path = folder.0.join("config.toml");
+        fs::write(
+            &path,
+            r#"
+extra_liters = nan
+sender_target = "10.0.0.2"
+listen_address = " "
+[radar_left]
+x = -inf
+y = 1e30
+width = 0.0
+height = nan
+[relative]
+num_positions = 0
+[pedal]
+history_seconds = 0.0
+[radar]
+range_m = 0.0
+fallback_car_length_m = -3.0
+"#,
+        )
+        .expect("write");
+        let loaded = OverlayConfig::load(&path);
+        assert_eq!(loaded.problem, None);
+        let cfg = loaded.config;
+        let left = &cfg.radar_left;
+        assert_eq!(
+            (left.x, left.y, left.width, left.height),
+            (50.0, MAX_COORDINATE, MIN_WINDOW_SIZE, 120.0)
+        );
+        assert_eq!(cfg.extra_liters, 0.5);
+        assert_eq!(cfg.sender_target, "10.0.0.2:5555");
+        assert_eq!(cfg.listen_address, "0.0.0.0:5555");
+        assert_eq!(cfg.relative.num_positions, 1);
+        assert_eq!(cfg.pedal.history_seconds, 1.0);
+        assert_eq!(cfg.radar.range_m, 1.0);
+        assert_eq!(cfg.radar.fallback_car_length_m, MIN_CAR_LENGTH_M);
+    }
+
+    /// A new folder that `drop` deletes.
+    struct TestFolder(PathBuf);
+
+    impl TestFolder {
+        fn new(name: &str) -> Self {
+            let folder =
+                std::env::temp_dir().join(format!("checking-config-{name}-{}", std::process::id()));
+            fs::remove_dir_all(&folder).ok();
+            fs::create_dir_all(&folder).expect("make the test folder");
+            Self(folder)
+        }
+    }
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).ok();
+        }
     }
 }

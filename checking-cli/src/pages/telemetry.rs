@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use checking_iracingio::ibt::{Recording, RecordingFile, Sample};
+use checking_iracingio::ibt::{MissingRideHeight, Recording, RecordingFile, Sample};
 use checking_iracingio::ride_height::{DIP_HEIGHT_MM, LapRideHeight};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -83,9 +83,12 @@ impl FolderProblem {
     }
 }
 
-/// The folder from the config, or the folder where iRacing puts its recordings.
+/// The folder from the config, or the folder where iRacing puts its recordings. An empty path in the
+/// config is the default folder.
 fn telemetry_folder(configured: Option<PathBuf>, documents: Option<PathBuf>) -> Option<PathBuf> {
-    configured.or_else(|| Some(documents?.join("iRacing").join("telemetry")))
+    configured
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .or_else(|| Some(documents?.join("iRacing").join("telemetry")))
 }
 
 /// Lists the recordings, with the newest one first. The list always has one or more files.
@@ -178,9 +181,14 @@ fn lowest_text(height_mm: f32) -> String {
 }
 
 /// The message for a file that the page cannot read. iRacing probably locks the newest file until
-/// the recording stops.
-fn unreadable_file_message(label: &str, is_newest: bool) -> String {
-    if is_newest {
+/// the recording stops. `error` is `None` if the file has no samples.
+fn unreadable_file_message(label: &str, is_newest: bool, error: Option<&anyhow::Error>) -> String {
+    if error.is_some_and(|error| error.is::<MissingRideHeight>()) {
+        format!(
+            "{label} has no ride heights, because iRacing does not record them for this car. \
+             Select a recording of a different car."
+        )
+    } else if is_newest {
         format!(
             "Cannot read {label}. iRacing possibly records to it now. Leave the car or push Alt+L \
              to stop the recording, and then click Refresh."
@@ -212,9 +220,9 @@ impl LapRow {
     fn new(ride_height: LapRideHeight, samples: &[Sample]) -> Self {
         Self {
             ride_height,
-            front_bar: range_text(samples.iter().map(|s| s.front_bar)),
-            rear_bar: range_text(samples.iter().map(|s| s.rear_bar)),
-            weight_jacker: range_text(samples.iter().map(|s| s.weight_jacker)),
+            front_bar: range_text(samples.iter().filter_map(|s| s.front_bar)),
+            rear_bar: range_text(samples.iter().filter_map(|s| s.rear_bar)),
+            weight_jacker: range_text(samples.iter().filter_map(|s| s.weight_jacker)),
         }
     }
 }
@@ -414,8 +422,10 @@ impl TelemetryPage {
                     Ok(loaded) if !loaded.recording.samples.is_empty() => {
                         Content::Loaded(Box::new(loaded))
                     }
-                    Ok(_) | Err(_) => {
-                        Content::Message(unreadable_file_message(&label, is_newest).into())
+                    read => {
+                        let message =
+                            unreadable_file_message(&label, is_newest, read.err().as_ref());
+                        Content::Message(message.into())
                     }
                 };
                 page.scroll_to_selected_lap();
@@ -767,7 +777,7 @@ mod tests {
             configured
         );
         assert_eq!(
-            telemetry_folder(None, documents),
+            telemetry_folder(Some(PathBuf::new()), documents),
             Some(Path::new("docs").join("iRacing").join("telemetry"))
         );
         assert_eq!(telemetry_folder(None, None), None);
@@ -841,13 +851,22 @@ mod tests {
 
     #[test]
     fn only_the_newest_file_can_be_a_recording_in_progress() {
-        let newest = unreadable_file_message("a", true);
-        let older = unreadable_file_message("a", false);
+        let newest = unreadable_file_message("a", true, None);
+        let older = unreadable_file_message("a", false, None);
         assert!(
             newest.contains("push Alt+L to stop the recording"),
             "{newest}"
         );
         assert!(older.contains("Select a different recording"), "{older}");
+    }
+
+    #[test]
+    fn a_car_without_ride_heights_is_not_a_damaged_file() {
+        let error = anyhow::Error::from(MissingRideHeight("LFrideHeight")).context("Cannot read a");
+        for is_newest in [true, false] {
+            let message = unreadable_file_message("a", is_newest, Some(&error));
+            assert!(message.starts_with("a has no ride heights"), "{message}");
+        }
     }
 
     #[test]
@@ -871,15 +890,15 @@ mod tests {
     #[test]
     fn a_lap_row_has_the_settings_of_its_samples() {
         let samples = [(5.0, -20.0), (6.0, 10.0)].map(|(front_bar, weight_jacker)| Sample {
-            front_bar,
-            rear_bar: 2.0,
-            weight_jacker,
+            front_bar: Some(front_bar),
+            rear_bar: None,
+            weight_jacker: Some(weight_jacker),
             ..Sample::default()
         });
         let row = LapRow::new(lap(0, 0, 5.0), &samples);
         assert_eq!(
             [row.front_bar, row.rear_bar, row.weight_jacker],
-            ["5 to 6", "2", "-20 to 10"]
+            ["5 to 6", "-", "-20 to 10"]
         );
     }
 }

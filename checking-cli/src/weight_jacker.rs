@@ -8,7 +8,10 @@
 //! gives two times the key presses, and the second press does not get lost.
 //!
 //! The joystick numbers are the same as in AutoHotkey and Pulover, thus `2Joy8` is joystick 2,
-//! button 8. The keys go to the window that has the focus, as with the Pulover macro.
+//! button 8.
+//!
+//! Windows gives the keys to the window that has the focus. The keys must not go to a different
+//! program, such as a chat, so the module sends them only while iRacing has the focus.
 
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
@@ -26,6 +29,17 @@ const POLL_PERIOD: Duration = Duration::from_millis(10);
 
 /// Time between two checks of the settings when the function is off.
 const DISABLED_PERIOD: Duration = Duration::from_millis(250);
+
+/// Time between two reads of a joystick that is not connected. Windows looks for the device again on
+/// each of these reads, which is slow.
+const DISCONNECTED_PERIOD: Duration = Duration::from_millis(250);
+
+/// The weight jacker of the Dallara IR18 has 40 steps, from -20 to 20. A larger number in the config
+/// file has no more effect, and could use all the memory.
+const MAX_PRESSES: u32 = 40;
+
+/// A larger delay in the config file would block the key presses for up to 49 days.
+const MAX_DELAY_MS: u32 = 1000;
 
 /// Settings of the weight jacker buttons. The defaults are the values of the Pulover macro that this
 /// function replaces.
@@ -78,7 +92,9 @@ impl Direction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ButtonState {
+    /// The button was not read yet, so a pressed button is possibly held for a long time.
     #[default]
+    Unknown,
     Released,
     Pressed,
 }
@@ -136,6 +152,9 @@ pub trait Joystick {
 
 /// Sends key presses.
 pub trait Keyboard {
+    /// Tells if iRacing has the focus, so that it gets the key presses.
+    fn is_game_focused(&mut self) -> bool;
+
     /// Presses and releases the arrow key one time.
     fn tap(&mut self, direction: Direction);
 }
@@ -147,6 +166,8 @@ pub struct Worker<J, K, S> {
     keyboard: K,
     sleep: S,
     detector: PressDetector,
+    /// The settings of the last poll.
+    config_before: WeightJackerConfig,
     /// The key presses that wait to be sent, in the order of the button presses.
     queue: VecDeque<Direction>,
     /// Time until the next key press can be sent. Only `sleep` lets time go by, because a read and
@@ -161,13 +182,15 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
             keyboard,
             sleep,
             detector: PressDetector::default(),
+            config_before: WeightJackerConfig::default(),
             queue: VecDeque::new(),
             wait: Duration::ZERO,
         }
     }
 
     /// Reads the buttons one time, adds the key presses of each new press to the queue, sends the
-    /// key presses that are due, and then waits until the next read.
+    /// key presses that are due, and then waits until the next read. Drops the queue when iRacing
+    /// does not have the focus, because a late change of the weight jacker would surprise the driver.
     pub fn poll(&mut self, config: &WeightJackerConfig) {
         if !config.enabled {
             // Forget the buttons and the queue, so that nothing is sent after the function goes
@@ -179,15 +202,30 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
             return;
         }
 
+        // A button that is held while the user selects its number in the settings is not a press.
+        let buttons_of = |c: &WeightJackerConfig| (c.joystick, c.up_button, c.down_button);
+        if buttons_of(config) != buttons_of(&self.config_before) {
+            self.detector = PressDetector::default();
+        }
+        self.config_before = *config;
+
         // A disconnected joystick has no pressed buttons. Thus a button held while the joystick
         // connects again counts as a new press.
-        let buttons = self.joystick.buttons(config.joystick).unwrap_or(0);
-        for direction in self.detector.update(buttons, config) {
-            self.queue
-                .extend(core::iter::repeat_n(direction, config.presses as usize));
+        let buttons = self.joystick.buttons(config.joystick);
+        let presses = config.presses.min(MAX_PRESSES) as usize;
+        for direction in self.detector.update(buttons.unwrap_or(0), config) {
+            self.queue.extend(core::iter::repeat_n(direction, presses));
+        }
+        if !self.queue.is_empty() && !self.keyboard.is_game_focused() {
+            log::warn!(
+                "Dropped {} weight jacker key presses, because iRacing does not have the focus. \
+                 Click the iRacing window, and then push the button again.",
+                self.queue.len()
+            );
+            self.queue.clear();
         }
 
-        let delay = Duration::from_millis(u64::from(config.delay_ms));
+        let delay = Duration::from_millis(config.delay_ms.min(MAX_DELAY_MS).into());
         while self.wait.is_zero() {
             let Some(direction) = self.queue.pop_front() else {
                 break;
@@ -197,14 +235,23 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
         }
 
         // Wake up when the next key press is due, if that is before the next read.
-        let period = if self.queue.is_empty() {
-            POLL_PERIOD
-        } else {
+        let period = if !self.queue.is_empty() {
             self.wait.min(POLL_PERIOD)
+        } else if buttons.is_none() {
+            DISCONNECTED_PERIOD
+        } else {
+            POLL_PERIOD
         };
         (self.sleep)(period);
         self.wait = self.wait.saturating_sub(period);
     }
+}
+
+/// Tells if a window with this class and title is the iRacing simulator. The launcher and the web
+/// pages of iRacing are different programs, and must not match.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_game_window(class: &str, title: &str) -> bool {
+    class == "SimWinClass" || title == "iRacing.com Simulator"
 }
 
 /// Starts the worker on its own thread. The worker reads `config` before each poll, so a change in
@@ -226,7 +273,7 @@ pub fn spawn(config: std::sync::Arc<std::sync::Mutex<WeightJackerConfig>>) {
 
 #[cfg(windows)]
 mod windows_input {
-    use super::{Direction, Joystick, Keyboard};
+    use super::{Direction, Joystick, Keyboard, is_game_window};
     use core::mem::size_of;
     use windows::Win32::Media::Multimedia::{
         JOY_RETURNBUTTONS, JOYERR_NOERROR, JOYINFOEX, joyGetPosEx,
@@ -254,10 +301,34 @@ mod windows_input {
         }
     }
 
+    // The `windows` crate has these functions only with its feature Win32_UI_WindowsAndMessaging.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetClassNameW(window: isize, text: *mut u16, capacity: i32) -> i32;
+        fn GetWindowTextW(window: isize, text: *mut u16, capacity: i32) -> i32;
+    }
+
     /// Sends the keys as scan codes, because iRacing does not see virtual keys.
     pub struct ScanCodeKeyboard;
 
     impl Keyboard for ScanCodeKeyboard {
+        fn is_game_focused(&mut self) -> bool {
+            // SAFETY: The function has no conditions.
+            let window = unsafe { GetForegroundWindow() };
+            let mut class = [0; 64];
+            // SAFETY: `class` has space for the given number of characters. A window handle that is
+            // not valid gives an error.
+            let class_length = unsafe { GetClassNameW(window, class.as_mut_ptr(), 64) };
+            let mut title = [0; 64];
+            // SAFETY: The same as for `GetClassNameW`.
+            let title_length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), 64) };
+            let text = |characters: &[u16], length: i32| {
+                String::from_utf16_lossy(&characters[..usize::try_from(length).unwrap_or(0)])
+            };
+            is_game_window(&text(&class, class_length), &text(&title, title_length))
+        }
+
         fn tap(&mut self, direction: Direction) {
             let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -273,7 +344,12 @@ mod windows_input {
             };
             let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
             // SAFETY: The inputs are plain keyboard events, and `cbsize` is the size of INPUT.
-            unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            if sent == 1 {
+                // Windows accepted only the press. Without the release, the key stays down.
+                // SAFETY: The same as above.
+                unsafe { SendInput(&inputs[1..], size_of::<INPUT>() as i32) };
+            }
         }
     }
 }
@@ -282,6 +358,7 @@ mod windows_input {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::cell::RefCell;
 
     const UP_MASK: u32 = 1 << 7; // Button 8.
     const DOWN_MASK: u32 = 1 << 2; // Button 3.
@@ -314,15 +391,51 @@ mod tests {
         }
     }
 
-    struct FakeKeyboard<'a>(&'a std::cell::RefCell<Vec<Event>>);
+    /// Records the key presses. The game has the focus for the first `focused_checks` checks.
+    struct FakeKeyboard<'a> {
+        events: &'a RefCell<Vec<Event>>,
+        focused_checks: usize,
+    }
 
     impl Keyboard for FakeKeyboard<'_> {
+        fn is_game_focused(&mut self) -> bool {
+            let is_focused = self.focused_checks > 0;
+            self.focused_checks = self.focused_checks.saturating_sub(1);
+            is_focused
+        }
+
         fn tap(&mut self, direction: Direction) {
-            self.0.borrow_mut().push(Event::Tap(direction));
+            self.events.borrow_mut().push(Event::Tap(direction));
         }
     }
 
-    /// Polls `polls` times, and returns the events and the joysticks that were read. The joystick
+    /// Polls one time with each config. The joystick gives one mask of `reads` to each poll that
+    /// reads it, and is then disconnected.
+    fn run_configs(
+        configs: &[WeightJackerConfig],
+        reads: Vec<Option<u32>>,
+        focused_checks: usize,
+    ) -> Vec<Event> {
+        let events = RefCell::new(Vec::new());
+        let joystick = FakeJoystick {
+            reads: reads.into_iter(),
+            joysticks_read: Vec::new(),
+        };
+        let keyboard = FakeKeyboard {
+            events: &events,
+            focused_checks,
+        };
+        let mut worker = Worker::new(joystick, keyboard, |duration| {
+            events.borrow_mut().push(Event::Sleep(duration));
+        });
+        for config in configs {
+            worker.poll(config);
+        }
+        drop(worker);
+        events.into_inner()
+    }
+
+    /// Reads released buttons one time, then polls `polls` times, and returns the events and the joysticks that were read. The joystick
     /// gives the masks of `reads` in sequence. After them, it is disconnected, thus the extra polls
     /// send the key presses that are still in the queue.
     fn run(
@@ -330,14 +443,20 @@ mod tests {
         reads: Vec<Option<u32>>,
         polls: usize,
     ) -> (Vec<Event>, Vec<u32>) {
-        let events = std::cell::RefCell::new(Vec::new());
+        let events = RefCell::new(Vec::new());
         let joystick = FakeJoystick {
-            reads: reads.into_iter(),
+            reads: [vec![Some(0)], reads].concat().into_iter(),
             joysticks_read: Vec::new(),
         };
-        let mut worker = Worker::new(joystick, FakeKeyboard(&events), |duration| {
+        let keyboard = FakeKeyboard {
+            events: &events,
+            focused_checks: usize::MAX,
+        };
+        let mut worker = Worker::new(joystick, keyboard, |duration| {
             events.borrow_mut().push(Event::Sleep(duration));
         });
+        worker.poll(config);
+        events.borrow_mut().clear();
         for _ in 0..polls {
             worker.poll(config);
         }
@@ -409,6 +528,7 @@ mod tests {
     fn a_held_button_gives_one_press() {
         let config = enabled();
         let mut detector = PressDetector::default();
+        assert_eq!(detector.update(0, &config).count(), 0);
 
         assert_eq!(
             detector.update(UP_MASK, &config).collect::<Vec<_>>(),
@@ -426,6 +546,7 @@ mod tests {
     fn both_buttons_at_the_same_time_give_both_presses() {
         let config = enabled();
         let mut detector = PressDetector::default();
+        assert_eq!(detector.update(0, &config).count(), 0);
 
         assert_eq!(
             detector
@@ -439,6 +560,7 @@ mod tests {
     fn other_buttons_give_no_press() {
         let config = enabled();
         let mut detector = PressDetector::default();
+        assert_eq!(detector.update(0, &config).count(), 0);
 
         assert_eq!(detector.update(!(UP_MASK | DOWN_MASK), &config).count(), 0);
     }
@@ -513,23 +635,66 @@ mod tests {
 
     #[test]
     fn turning_the_function_off_drops_the_queued_key_presses() {
-        let events = std::cell::RefCell::new(Vec::new());
-        let joystick = FakeJoystick {
-            reads: vec![Some(UP_MASK)].into_iter(),
-            joysticks_read: Vec::new(),
+        let mut configs = vec![enabled(); 2];
+        configs.push(WeightJackerConfig::default());
+        configs.extend([enabled(); drain_polls(1)]);
+        let events = run_configs(&configs, vec![Some(0), Some(UP_MASK)], usize::MAX);
+        assert_eq!(taps(&events), [Direction::Up]);
+    }
+
+    #[test]
+    fn a_button_held_when_the_settings_change_is_not_a_press() {
+        let other_button = WeightJackerConfig {
+            up_button: 1,
+            ..enabled()
         };
-        let mut worker = Worker::new(joystick, FakeKeyboard(&events), |duration| {
-            events.borrow_mut().push(Event::Sleep(duration));
-        });
-
-        worker.poll(&enabled());
-        worker.poll(&WeightJackerConfig::default());
-        for _ in 0..drain_polls(1) {
-            worker.poll(&enabled());
+        for before in [WeightJackerConfig::default(), other_button] {
+            let reads = vec![Some(UP_MASK); 4];
+            let events = run_configs(&[before, enabled(), enabled()], reads, usize::MAX);
+            assert_eq!(taps(&events), [], "{before:?}");
         }
-        drop(worker);
+    }
 
-        assert_eq!(taps(&events.into_inner()), [Direction::Up]);
+    #[test]
+    fn keys_go_only_to_iracing() {
+        let configs = [enabled(); drain_polls(1)];
+        let reads = vec![Some(0), Some(UP_MASK)];
+        assert_eq!(taps(&run_configs(&configs, reads.clone(), 0)), []);
+        // The polls are 10 ms apart, so the game loses the focus 60 ms after the button press.
+        assert_eq!(taps(&run_configs(&configs, reads, 6)), [Direction::Up; 2]);
+    }
+
+    #[test]
+    fn only_the_simulator_is_the_game() {
+        assert!(is_game_window("SimWinClass", ""));
+        assert!(is_game_window("", "iRacing.com Simulator"));
+        assert!(!is_game_window("Chrome_WidgetWin_1", "iRacing"));
+        assert!(!is_game_window("", ""));
+    }
+
+    #[test]
+    fn config_values_out_of_range_are_limited() {
+        let config = WeightJackerConfig {
+            presses: u32::MAX,
+            delay_ms: u32::MAX,
+            ..enabled()
+        };
+        let (events, _) = run(&config, vec![Some(UP_MASK)], 40 * 100 + 1);
+        let times: Vec<_> = tap_times(&events)
+            .into_iter()
+            .map(|(time, _)| time)
+            .collect();
+        let expected: Vec<_> = (0..40).map(Duration::from_secs).collect();
+        assert_eq!(times, expected);
+    }
+
+    #[test]
+    fn a_disconnected_joystick_is_read_less_often() {
+        let (events, _) = run(&enabled(), vec![None, Some(0)], 2);
+        assert_eq!(
+            events,
+            [Event::Sleep(DISCONNECTED_PERIOD), Event::Sleep(POLL_PERIOD)]
+        );
     }
 
     #[test]

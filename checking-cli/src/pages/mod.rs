@@ -105,6 +105,7 @@ pub struct MainView {
     telemetry: Entity<telemetry::TelemetryPage>,
     options: options::OptionsPage,
     simulation_cache: Option<(SimulationKey, Option<[SimulationResult; 4]>)>,
+    pit_now_hold: fuel::PitNowHold,
 }
 
 impl MainView {
@@ -120,6 +121,7 @@ impl MainView {
             telemetry,
             options,
             simulation_cache: None,
+            pit_now_hold: fuel::PitNowHold::default(),
         }
     }
 
@@ -136,7 +138,33 @@ impl MainView {
     }
 }
 
-fn render_connection_status(state: &AppState) -> impl IntoElement {
+/// The status text of the main window while no sender is connected.
+fn disconnected_text(has_old_data: bool, listen_address: &str) -> String {
+    if has_old_data {
+        return "Disconnected. The app shows the last data that it received.".to_string();
+    }
+    let action = if cfg!(windows) {
+        "Start iRacing and get in the car"
+    } else {
+        "Start checking on the PC that runs iRacing, and see the Sender page for its settings"
+    };
+    format!("Waiting for telemetry on {listen_address}. {action}.")
+}
+
+/// The lap of the player and the leader, at the right end of the status row.
+fn lap_text(state: &AppState) -> String {
+    let gap = match state.laps_down {
+        0 => "On the lead lap".to_string(),
+        1 => "1 lap down".to_string(),
+        laps => format!("{laps} laps down"),
+    };
+    format!(
+        "Lap {} | Leader: lap {} | {gap}",
+        state.current_lap, state.latest_frame.leader_lap
+    )
+}
+
+fn render_connection_status(state: &AppState, listen_address: &str) -> impl IntoElement {
     let fill = if state.connected {
         Color::rgb(20, 60, 30)
     } else {
@@ -152,23 +180,16 @@ fn render_connection_status(state: &AppState) -> impl IntoElement {
     let row = if state.connected {
         row.child(num(
             format!(
-                "Connected - {} Hz | Latency: {}ms",
+                "Connected - {} Hz | Latency: {} ms",
                 state.current_hz, state.latency_ms
             ),
             14.0,
             GREEN,
         ))
-        .child(num(
-            format!(
-                "Lap {} | Leader: L{} | Gap: {} lap(s)",
-                state.current_lap, state.latest_frame.leader_lap, state.laps_down
-            ),
-            14.0,
-            LIGHT_GRAY,
-        ))
+        .child(num(lap_text(state), 14.0, LIGHT_GRAY))
     } else {
         row.child(text(
-            "Waiting for connection on 0.0.0.0:5555...",
+            disconnected_text(state.frame_count > 0, listen_address),
             14.0,
             YELLOW,
         ))
@@ -184,7 +205,8 @@ impl Render for MainView {
 
         let (status, tab_bar_errors, page) = {
             let state = state_handle.lock().unwrap();
-            let status = render_connection_status(&state).into_any_element();
+            let status =
+                render_connection_status(&state, &config.listen_address).into_any_element();
             let error_count = state.parse_errors.len();
             let page = match self.page {
                 Page::Fuel => {
@@ -194,6 +216,7 @@ impl Render for MainView {
                         simulations.as_ref(),
                         config.extra_liters,
                         config.fuel_tank_pct,
+                        &mut self.pit_now_hold,
                     )
                     .into_any_element()
                 }
@@ -237,7 +260,8 @@ impl Render for MainView {
             .child(tab_bar)
             .child(
                 div()
-                    .id("page")
+                    // Each page has its own scroll position.
+                    .id(("page", selected))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
@@ -257,6 +281,31 @@ mod tests {
         assert_eq!(Page::Errors.label(0), "Errors (0)");
         assert_eq!(Page::Errors.label(12), "Errors (12)");
         assert_eq!(Page::Fuel.label(12), "Fuel");
+    }
+
+    #[test]
+    fn disconnected_text_tells_if_the_data_is_old() {
+        let waiting = disconnected_text(false, "0.0.0.0:6000");
+        assert!(waiting.contains("0.0.0.0:6000"), "{waiting}");
+        assert_eq!(
+            disconnected_text(true, "0.0.0.0:6000"),
+            "Disconnected. The app shows the last data that it received."
+        );
+    }
+
+    #[test]
+    fn lap_text_names_the_gap() {
+        let mut state = AppState::new();
+        state.current_lap = 12;
+        state.latest_frame.leader_lap = 14;
+        for (laps_down, text) in [
+            (0, "Lap 12 | Leader: lap 14 | On the lead lap"),
+            (1, "Lap 12 | Leader: lap 14 | 1 lap down"),
+            (2, "Lap 12 | Leader: lap 14 | 2 laps down"),
+        ] {
+            state.laps_down = laps_down;
+            assert_eq!(lap_text(&state), text);
+        }
     }
 
     #[test]

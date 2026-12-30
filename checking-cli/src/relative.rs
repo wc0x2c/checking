@@ -57,15 +57,15 @@ pub fn relative_gap(player: &DriverInfo, driver: &DriverInfo) -> RelativeGap {
     };
 
     let lap_time = player_reference_lap_time(player);
+    let track_time_delta = track_delta * lap_time;
     let time_delta = if driver.est_time > 0.0 && player.est_time > 0.0 {
         let est_time_delta = driver_est_time_in_player_scale(player, driver) - player.est_time;
-        match crossing {
-            LineCrossing::None => est_time_delta,
-            LineCrossing::DriverCrossed => est_time_delta + lap_time,
-            LineCrossing::PlayerCrossed => est_time_delta - lap_time,
-        }
+        // `est_time` and `lap_dist_pct` of a car can go back to zero in different frames. Thus the
+        // number of laps to correct comes from the two gaps, and not from `crossing`.
+        let laps_apart = ((track_time_delta - est_time_delta) / lap_time).round();
+        est_time_delta + laps_apart * lap_time
     } else {
-        track_delta * lap_time
+        track_time_delta
     };
 
     RelativeGap {
@@ -168,6 +168,17 @@ mod tests {
         let gap = relative_gap(&player, &driver);
 
         assert_eq!(gap.lap_diff, -1);
+    }
+
+    #[test]
+    fn est_time_that_wraps_before_the_track_position_keeps_the_gap() {
+        let player = car(0, 3, 0.990, CLASS_LAP_TIME_S);
+        let mut driver = car(1, 3, 0.9999, CLASS_LAP_TIME_S);
+        driver.est_time = 0.01;
+
+        let gap = relative_gap(&player, &driver);
+
+        assert!((gap.time_delta - 1.21).abs() < TOLERANCE_S, "{gap:?}");
     }
 
     #[test]

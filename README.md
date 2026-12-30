@@ -14,12 +14,38 @@ iRacing. It sends the telemetry over TCP to port 5555, so the GUI can run on
 the same machine or on a second machine.
 
 ## Installation
-Either build from published source in crates.io.
+Download the Windows zip from [github releases](https://github.com/wc0x2c/checking/releases),
+extract it and run `checking.exe`. The binary is not signed, so Windows can show
+a warning at the first start.
+
+Or build from the published source in crates.io.
 ```
 $ cargo install checking-cli --locked
 ```
 
-Or download the Windows binary from [github releases](https://github.com/wc0x2c/checking/releases).
+On Linux, the app shows telemetry from a Windows computer. The build needs the
+development packages of `libxcb`, `libxkbcommon` and `libxkbcommon-x11`.
+
+## First session
+1. Start `checking.exe`, and then go on track in iRacing. The status row turns
+   green when telemetry arrives.
+2. Turn on the overlays on the Options page. Run iRacing in a window or in a
+   borderless window, because an overlay cannot show above exclusive full screen.
+3. Drive some green laps. The fuel numbers show after two or three laps. Laps
+   with a yellow flag or a pit stop do not count.
+
+## A second computer
+On the iRacing computer, set `sender_target` in
+`%APPDATA%\checking\overlay_config.toml` to the address of the second computer,
+for example `sender_target = "192.168.1.20:5555"`. Then start the app again on
+both computers. They must have the same version of the app.
+
+The connection has no password and no encryption, so use it only on a network
+that you trust.
+
+## Problems
+The Errors page shows problems with the connection and the settings. The log is
+in `%APPDATA%\checking\checking.log`.
 
 ## Overlays
 Turn on each overlay on the Options page. Unlock the overlays there to move them.
@@ -34,7 +60,8 @@ Turn on each overlay on the Options page. Unlock the overlays there to move them
 | Radar Left and Radar Right | Position of a car that is alongside |
 
 On Windows, the app can also make one wheel button press move the weight jacker
-many steps. Set the buttons on the Options page.
+many steps. Set the buttons on the Options page. The app sends the keys only
+while iRacing has the focus.
 
 ## Setup pages
 The main window has two pages that help with the car setup. They are made for

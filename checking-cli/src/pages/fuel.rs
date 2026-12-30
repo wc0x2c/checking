@@ -8,7 +8,10 @@
 //! text on the page changes but nothing moves.
 
 use checking_fuel::{AppState, SimulationResult};
-use gpui::{Div, FontWeight, IntoElement, ParentElement, Styled, canvas, div, px};
+use gpui::{
+    Div, FontWeight, IntoElement, ParentElement, Styled, canvas, div, prelude::FluentBuilder as _,
+    px,
+};
 
 use crate::pit_now::{PitNow, StopNeed};
 use crate::strategy::StrategyOutcome;
@@ -16,7 +19,7 @@ use crate::ui::paint::{Anchor, Painter, edges, pt, rect};
 use crate::ui::plot::{self, LapChart, Marker, Series};
 use crate::ui::{
     self, AVG_COLOR, Color, GRAY, HEADER_TEXT_COLOR, LOW_COLOR, MAX_COLOR, PIT_COLOR, PUSH_COLOR,
-    RED, WHITE, num, text,
+    RED, WARNING_TEXT_COLOR, WHITE, num, text,
 };
 
 const WARNING_BACKGROUND_COLOR: Color = Color::rgb(80, 20, 20);
@@ -36,7 +39,8 @@ const LAPS_DOWN_WARNING_HEIGHT: f32 = 58.0;
 /// The fuel use chart. Its "waiting for lap data" placeholder has the same height.
 const CHART_HEIGHT: f32 = 280.0;
 
-/// The bottom row of panels (stint timeline and lap table).
+/// The minimum height of the bottom row of panels (stint timeline and lap table). The lap table can
+/// be taller.
 const BOTTOM_PANEL_HEIGHT: f32 = 260.0;
 
 /// Width of the stint timeline panel.
@@ -72,6 +76,47 @@ pub fn stops_text(can_finish: bool, stops: i32) -> String {
     }
 }
 
+/// Keeps the PIT NOW plan steady during a lap.
+///
+/// The fuel use is not even in a lap. Without this hold, a plan near a limit changes between two
+/// results many times in each lap.
+#[derive(Default)]
+pub struct PitNowHold {
+    last: Option<PitNow>,
+}
+
+impl PitNowHold {
+    /// Returns the plan to show. During a lap, the need only gets worse, and a wait that is not
+    /// possible stays not possible. A new lap or a car on pit road takes the new plan with no
+    /// change.
+    fn update(&mut self, mut plan: PitNow, is_on_pit_road: bool) -> PitNow {
+        // The first pit lap is the current lap.
+        let last = self
+            .last
+            .take()
+            .filter(|last| last.pit_laps == plan.pit_laps && !is_on_pit_road);
+        if let Some(last) = last {
+            plan.need = worse_need(last.need, plan.need);
+            plan.wait_until_lap = last.wait_until_lap.and(plan.wait_until_lap);
+        }
+        self.last = Some(plan.clone());
+        plan
+    }
+}
+
+fn worse_need(a: StopNeed, b: StopNeed) -> StopNeed {
+    match (a, b) {
+        (StopNeed::OutOfReach, _) | (_, StopNeed::OutOfReach) => StopNeed::OutOfReach,
+        (StopNeed::Needed, _) | (_, StopNeed::Needed) => StopNeed::Needed,
+        (StopNeed::NotNeeded, StopNeed::NotNeeded) => StopNeed::NotNeeded,
+    }
+}
+
+/// A fuel rate for the driver, rounded down to the 0.01 L that the PIT NOW text shows.
+fn round_down_rate(rate: f32) -> f32 {
+    (rate * 100.0).floor() / 100.0
+}
+
 /// The instructions for a stop at the end of the current lap, on one line.
 ///
 /// The fuel is rounded up and the rates are rounded down, so that a driver who follows the text
@@ -85,15 +130,14 @@ pub fn pit_now_text(plan: &PitNow) -> String {
         }
         StopNeed::Needed => {}
     }
-    let round_down = |rate: f32| (rate * 100.0).floor() / 100.0;
     let mut parts = vec![
         add,
-        format!("burn up to {:.2} L/lap", round_down(plan.burn_target)),
+        format!("burn up to {:.2} L/lap", round_down_rate(plan.burn_target)),
     ];
     if let Some(rate) = plan.save_target {
         parts.push(format!(
             "save to {:.2} L/lap for 1 less stop",
-            round_down(rate)
+            round_down_rate(rate)
         ));
     }
     if let Some(lap) = plan.wait_until_lap {
@@ -137,12 +181,15 @@ pub fn render(
     sim_results: Option<&[SimulationResult; 4]>,
     extra_liters: f32,
     fuel_tank_pct: Option<f32>,
+    pit_now_hold: &mut PitNowHold,
 ) -> impl IntoElement {
     let total_laps = state.get_effective_total_laps();
     let fuel_capacity =
         checking_fuel::get_effective_fuel_capacity(state.get_fuel_capacity(), fuel_tank_pct);
     let analysis = crate::strategy::analyze(state, extra_liters, fuel_capacity);
     let rates = crate::strategy::Rates::from_state(state, total_laps);
+    let pit_now = PitNow::new(state, &rates, fuel_capacity, extra_liters)
+        .map(|plan| pit_now_hold.update(plan, state.latest_frame.on_pit_road == 1));
     let outcome = |label: &str| analysis.outcomes.iter().find(|o| o.label == label);
     let outcomes = [
         outcome("LOW"),
@@ -166,24 +213,29 @@ pub fn render(
             div()
                 .flex()
                 .gap(px(12.0))
-                .h(px(BOTTOM_PANEL_HEIGHT))
-                .child(div().w(px(TIMELINE_WIDTH)).flex().flex_col().children(
-                    render_timeline_panel(
-                        state,
-                        &analysis,
-                        &rates,
-                        outcomes,
-                        sim_results,
-                        fuel_capacity,
-                        extra_liters,
-                    ),
-                ))
+                .min_h(px(BOTTOM_PANEL_HEIGHT))
+                .child(
+                    div()
+                        .w(px(TIMELINE_WIDTH))
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(render_timeline_panel(
+                            state,
+                            &analysis,
+                            pit_now,
+                            outcomes,
+                            sim_results,
+                            fuel_capacity,
+                            extra_liters,
+                        )),
+                )
                 .child(render_lap_table(state, total_laps)),
         )
 }
 
 fn render_fuel_rates(rates: &crate::strategy::Rates, total_laps: i32) -> Div {
-    let rate_text = |rate: Option<f32>| rate.map_or("N/A".to_string(), |v| format!("{v:.3}L"));
+    let rate_text = |rate: Option<f32>| rate.map_or("N/A".to_string(), |v| format!("{v:.3} L"));
     let avg_lap_count = ((total_laps as f32 * 0.10).ceil() as usize).max(5);
     let short_lap_count = ((total_laps as f32 * 0.05).ceil() as usize).max(3);
     div()
@@ -213,16 +265,18 @@ fn render_fuel_rates(rates: &crate::strategy::Rates, total_laps: i32) -> Div {
 }
 
 fn render_laps_down_warning(laps_down: i32, laps_to_go: f32) -> Div {
-    ui::frame(WARNING_BACKGROUND_COLOR, Some((2.0, RED)), 12.0)
+    let laps = if laps_down == 1 { "LAP" } else { "LAPS" };
+    ui::frame(WARNING_BACKGROUND_COLOR, Some((2.0, RED)), 0.0)
+        .px(px(12.0))
         .rounded(px(8.0))
-        .w_full()
+        .size_full()
         .flex()
         .items_center()
         .gap(px(8.0))
         .child(text("⚠", 24.0, RED))
         .child(
             num(
-                format!("DOWN {laps_down} LAP(S) - Race ends when LEADER finishes! ({laps_to_go:.0} laps to go)"),
+                format!("DOWN {laps_down} {laps} - Your race ends when the LEADER finishes ({laps_to_go:.0} laps to go)"),
                 16.0,
                 WARNING_TEXT_LIGHT_COLOR,
             )
@@ -237,7 +291,8 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
         Some((1.0, CHART_STROKE_COLOR)),
         12.0,
     )
-    .rounded(px(8.0));
+    .rounded(px(8.0))
+    .child(ui::heading("📈 FUEL USAGE PER LAP", 16.0, HEADER_TEXT_COLOR).mb(px(4.0)));
     if filtered.is_empty() {
         return frame.child(plot::empty_chart(
             CHART_HEIGHT,
@@ -275,7 +330,7 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
         if let Some(rate) = rate {
             series.push(
                 Series::new(name, flat(rate), color)
-                    .legend(format!("{name} {rate:.3}L"))
+                    .legend(format!("{name} {rate:.3} L"))
                     .width(2.5)
                     .dashed(),
             );
@@ -301,33 +356,40 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
         )
         .collect();
 
-    frame
-        .child(ui::heading("📈 FUEL USAGE PER LAP", 16.0, HEADER_TEXT_COLOR).mb(px(4.0)))
-        .child(
-            LapChart {
-                id: "fuel-per-lap".into(),
-                series,
-                markers,
-                x_label: None,
-                y_label: None,
-            }
-            .render(CHART_HEIGHT),
-        )
+    frame.child(
+        LapChart {
+            id: "fuel-per-lap".into(),
+            series,
+            markers,
+            x_label: None,
+            y_label: None,
+        }
+        .render(CHART_HEIGHT),
+    )
 }
 
 fn render_timeline_panel(
     state: &AppState,
     analysis: &crate::strategy::StrategyAnalysis,
-    rates: &crate::strategy::Rates,
+    pit_now: Option<PitNow>,
     outcomes: [Option<&StrategyOutcome>; 4],
     sim_results: Option<&[SimulationResult; 4]>,
     fuel_capacity: f32,
     extra_liters: f32,
-) -> Option<Div> {
+) -> Div {
     let total_laps = state.get_effective_total_laps();
     let has_avg = outcomes[1].is_some();
     if state.current_lap <= 0 || !has_avg || total_laps <= 0 {
-        return None;
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(ui::heading("STINT TIMELINE", 16.0, HEADER_TEXT_COLOR))
+            .child(text(
+                "The pit stops of each strategy show here after some laps with a green flag.",
+                14.0,
+                GRAY,
+            ));
     }
     let current_fuel = state.latest_frame.fuel_level;
     let current_lap = state.get_current_lap_fractional();
@@ -394,14 +456,14 @@ fn render_timeline_panel(
         });
     }
 
-    let pit_now = PitNow::new(state, rates, fuel_capacity, extra_liters);
     if let Some(plan) = pit_now
         .as_ref()
         .filter(|plan| plan.need != StopNeed::NotNeeded)
     {
         rows.push(StintRow {
             label: "PIT NOW".to_string(),
-            fuel_per_lap: plan.burn_target,
+            // The same value as in the text below the timeline.
+            fuel_per_lap: round_down_rate(plan.burn_target),
             color: PIT_NOW_COLOR,
             pit_laps: plan.pit_laps.clone(),
             stops: plan.pit_laps.len() as i32,
@@ -411,49 +473,49 @@ fn render_timeline_panel(
         });
     }
 
-    Some(
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .child(ui::heading(
-                format!("STINT TIMELINE ({fuel_capacity:.1}L tank)"),
-                16.0,
-                HEADER_TEXT_COLOR,
-            ))
-            .child(
-                div().w_full().h(px(TIMELINE_HEIGHT)).child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, cx| {
-                            paint_stint_timeline(
-                                &mut Painter::new(window, cx),
-                                edges(bounds),
-                                &rows,
-                                total_laps,
-                                current_lap,
-                            )
-                        },
-                    )
-                    .size_full(),
-                ),
-            )
-            .child(ui::reserved_row(
-                PIT_NOW_TEXT_HEIGHT,
-                pit_now.map(|plan| {
-                    // The caution color shows that a later stop is better.
-                    let color = match (plan.need, plan.wait_until_lap) {
-                        (StopNeed::OutOfReach, _) => RED,
-                        (StopNeed::Needed, Some(_)) => CAUTION_TEXT_LIGHT_COLOR,
-                        (StopNeed::Needed, None) | (StopNeed::NotNeeded, _) => PIT_NOW_COLOR,
-                    };
-                    num(pit_now_text(&plan), PIT_NOW_TEXT_SIZE, color).whitespace_nowrap()
-                }),
-            )),
-    )
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(ui::heading(
+            format!("STINT TIMELINE ({fuel_capacity:.1} L tank)"),
+            16.0,
+            HEADER_TEXT_COLOR,
+        ))
+        .child(
+            div().w_full().h(px(TIMELINE_HEIGHT)).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        paint_stint_timeline(
+                            &mut Painter::new(window, cx),
+                            edges(bounds),
+                            &rows,
+                            total_laps,
+                            current_lap,
+                        )
+                    },
+                )
+                .size_full(),
+            ),
+        )
+        .child(ui::reserved_row(
+            PIT_NOW_TEXT_HEIGHT,
+            pit_now.map(|plan| {
+                // The caution color shows that a later stop is better.
+                let color = match (plan.need, plan.wait_until_lap) {
+                    (StopNeed::OutOfReach, _) => WARNING_TEXT_COLOR,
+                    (StopNeed::Needed, Some(_)) => CAUTION_TEXT_LIGHT_COLOR,
+                    (StopNeed::Needed, None) | (StopNeed::NotNeeded, _) => PIT_NOW_COLOR,
+                };
+                num(pit_now_text(&plan), PIT_NOW_TEXT_SIZE, color)
+                    .line_height(px(PIT_NOW_TEXT_HEIGHT / 2.0))
+                    .w_full()
+            }),
+        ))
 }
 
-const TIMELINE_LABEL_W: f32 = 96.0;
+const TIMELINE_LABEL_W: f32 = 112.0;
 const TIMELINE_TRAILER_W: f32 = 86.0;
 const TIMELINE_ROW_H: f32 = 26.0;
 const TIMELINE_BAR_H: f32 = 16.0;
@@ -464,9 +526,10 @@ const TIMELINE_AXIS_H: f32 = 18.0;
 const TIMELINE_MAX_ROWS: usize = 6;
 const TIMELINE_HEIGHT: f32 = TIMELINE_MAX_ROWS as f32 * TIMELINE_ROW_H + TIMELINE_AXIS_H;
 
-/// The line of PIT NOW instructions below the timeline.
-const PIT_NOW_TEXT_HEIGHT: f32 = 22.0;
-/// The longest instructions fit in `TIMELINE_WIDTH` at this size.
+/// The PIT NOW instructions below the timeline. The space is for two lines, because the text wraps
+/// when the window is narrow.
+const PIT_NOW_TEXT_HEIGHT: f32 = 32.0;
+/// The longest instructions fit on one line in `TIMELINE_WIDTH` at this size.
 const PIT_NOW_TEXT_SIZE: f32 = 11.0;
 
 /// Stint timeline: the pit laps for each fuel strategy on a shared lap axis.
@@ -602,10 +665,17 @@ fn paint_stint_timeline(
 }
 
 fn render_lap_table(state: &AppState, total_laps: i32) -> Div {
-    let panel = div().w(px(400.0)).flex().flex_col().gap(px(4.0));
-    if state.lap_data.is_empty() {
-        return panel;
-    }
+    let panel = div()
+        .w(px(400.0))
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .child(ui::heading(
+            format!("📋 RECENT FUEL USAGE (last {LAP_TABLE_ROWS} strategy laps)"),
+            16.0,
+            HEADER_TEXT_COLOR,
+        ));
     let (avg_laps, push_laps, low_laps) = state.get_strategy_lap_assignments(total_laps);
     let is_used =
         |lap: i32| avg_laps.contains(&lap) || push_laps.contains(&lap) || low_laps.contains(&lap);
@@ -614,14 +684,19 @@ fn render_lap_table(state: &AppState, total_laps: i32) -> Div {
         .iter()
         .filter(|lap| is_used(lap.lap_number))
         .collect();
-    let skip = laps.len().saturating_sub(LAP_TABLE_ROWS);
-    laps.drain(..skip);
+    if laps.is_empty() {
+        return panel.child(text("No strategy laps yet.", 14.0, GRAY));
+    }
+    // The newest lap is first, so that it shows when the window is small.
+    laps.reverse();
+    laps.truncate(LAP_TABLE_ROWS);
 
     let row = |cells: [Div; 4]| {
         let [a, b, c, d] = cells;
         div()
             .flex()
-            .h(px(20.0))
+            .items_center()
+            .h(px(22.0))
             .child(a.w(px(60.0)))
             .child(b.w(px(80.0)))
             .child(c.w(px(80.0)))
@@ -655,17 +730,8 @@ fn render_lap_table(state: &AppState, total_laps: i32) -> Div {
         .when(i % 2 == 1, |r| r.bg(Color::gray(255).faded(0.04)))
     });
 
-    panel
-        .child(ui::heading(
-            format!("📋 RECENT FUEL USAGE (Last {LAP_TABLE_ROWS} Strategy Laps)"),
-            16.0,
-            HEADER_TEXT_COLOR,
-        ))
-        .child(header)
-        .children(body)
+    panel.child(header).children(body)
 }
-
-use gpui::prelude::FluentBuilder as _;
 
 #[cfg(test)]
 mod tests {
@@ -726,6 +792,52 @@ mod tests {
                 ..pit_now(None, None)
             };
             assert_eq!(pit_now_text(&plan), text);
+        }
+    }
+
+    #[test]
+    fn held_plan_only_gets_worse_during_a_lap() {
+        let plan = |need, wait_until_lap| PitNow {
+            need,
+            ..pit_now(None, wait_until_lap)
+        };
+        let mut hold = PitNowHold::default();
+        for (new, shown) in [
+            (
+                plan(StopNeed::NotNeeded, Some(17)),
+                plan(StopNeed::NotNeeded, Some(17)),
+            ),
+            (plan(StopNeed::Needed, None), plan(StopNeed::Needed, None)),
+            (
+                plan(StopNeed::NotNeeded, Some(17)),
+                plan(StopNeed::Needed, None),
+            ),
+        ] {
+            assert_eq!(hold.update(new, false), shown);
+        }
+
+        // The amounts are not held.
+        let less_fuel = PitNow {
+            fuel_to_add: 20.0,
+            ..plan(StopNeed::Needed, None)
+        };
+        assert_eq!(hold.update(less_fuel.clone(), false), less_fuel);
+    }
+
+    #[test]
+    fn a_new_lap_or_a_stop_releases_the_held_plan() {
+        let good = PitNow {
+            need: StopNeed::NotNeeded,
+            ..pit_now(None, Some(17))
+        };
+        let next_lap = PitNow {
+            pit_laps: vec![13, 30],
+            ..good.clone()
+        };
+        for (plan, is_on_pit_road) in [(next_lap, false), (good, true)] {
+            let mut hold = PitNowHold::default();
+            hold.update(pit_now(None, None), false);
+            assert_eq!(hold.update(plan.clone(), is_on_pit_road), plan);
         }
     }
 

@@ -23,14 +23,14 @@ checking-protocol = { path = "../crates/checking-protocol", version = "0.1.0" }
 checking-fuel = { path = "../crates/checking-fuel", version = "0.1.0" }
 checking-iracingio = { path = "../crates/checking-iracingio", version = "0.1.0" }
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 gpui-component = "1.1.0"
+gpui-kit-assets = "1.1.0"
 log = "0.4"
 env_logger = "0.11"
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 anyhow = { workspace = true }
-deku = { workspace = true }
 futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
@@ -43,4 +43,5 @@ windows = { version = "0.52", features = [
 ] }
 
 [dev-dependencies]
+deku = { workspace = true }
 proptest = "1"

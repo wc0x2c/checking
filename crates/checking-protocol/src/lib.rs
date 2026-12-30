@@ -1,6 +1,58 @@
+use core::fmt;
 use deku::prelude::*;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
+
+/// The most cars in one frame. iRacing has a maximum of 64 cars and a pace car in a session.
+pub const MAX_DRIVERS: usize = 128;
+
+/// The largest frame that a receiver accepts. A frame with [`MAX_DRIVERS`] is smaller.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// iRacing uses this lap count for a session with no lap limit.
+const UNLIMITED_LAPS: i32 = 32767;
+
+/// The reason why [`TelemetryFrame::decode`] rejects a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameError {
+    /// The sender uses a different protocol version.
+    Version { found: u16 },
+    /// The bytes are not a telemetry frame.
+    Corrupt(String),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Version { found } => write!(
+                f,
+                "The sender uses protocol version {found}, and this app uses version \
+                 {PROTOCOL_VERSION}. Install the same version of checking on both PCs."
+            ),
+            Self::Corrupt(reason) => write!(f, "The data is not a telemetry frame: {reason}"),
+        }
+    }
+}
+
+impl core::error::Error for FrameError {}
+
+/// Copies the text into a field of `N` bytes with zero padding. Text that is too long ends at a
+/// character boundary, and the last byte is always zero.
+fn fixed_text<const N: usize>(text: &str) -> Vec<u8> {
+    let mut field = vec![0; N];
+    let length = (0..=text.len().min(N - 1))
+        .rev()
+        .find(|&end| text.is_char_boundary(end))
+        .unwrap_or_default();
+    field[..length].copy_from_slice(&text.as_bytes()[..length]);
+    field
+}
+
+/// Returns the text before the first zero byte.
+fn read_text(field: &[u8]) -> String {
+    let text = field.split(|&byte| byte == 0).next().unwrap_or_default();
+    String::from_utf8_lossy(text).into_owned()
+}
 
 /// One driver and car in the session.
 #[derive(Debug, Clone, PartialEq, DekuRead, DekuWrite)]
@@ -35,23 +87,17 @@ pub struct DriverInfo {
 impl DriverInfo {
     /// Returns user_name as a String.
     pub fn get_user_name(&self) -> String {
-        String::from_utf8_lossy(&self.user_name)
-            .trim_end_matches('\0')
-            .to_string()
+        read_text(&self.user_name)
     }
 
     /// Returns car_number as a String.
     pub fn get_car_number(&self) -> String {
-        String::from_utf8_lossy(&self.car_number)
-            .trim_end_matches('\0')
-            .to_string()
+        read_text(&self.car_number)
     }
 
     /// Returns license_string as a String.
     pub fn get_license_string(&self) -> String {
-        String::from_utf8_lossy(&self.license_string)
-            .trim_end_matches('\0')
-            .to_string()
+        read_text(&self.license_string)
     }
 
     /// Makes a `DriverInfo` from strings. The car starts in first position at
@@ -63,28 +109,13 @@ impl DriverInfo {
         license_string: &str,
         irating: i32,
     ) -> Self {
-        let mut user_name_bytes = vec![0u8; 64];
-        let user_name_src = user_name.as_bytes();
-        user_name_bytes[..user_name_src.len().min(63)]
-            .copy_from_slice(&user_name_src[..user_name_src.len().min(63)]);
-
-        let mut car_number_bytes = vec![0u8; 16];
-        let car_number_src = car_number.as_bytes();
-        car_number_bytes[..car_number_src.len().min(15)]
-            .copy_from_slice(&car_number_src[..car_number_src.len().min(15)]);
-
-        let mut license_bytes = vec![0u8; 16];
-        let license_src = license_string.as_bytes();
-        license_bytes[..license_src.len().min(15)]
-            .copy_from_slice(&license_src[..license_src.len().min(15)]);
-
         Self {
             car_idx,
-            user_name: user_name_bytes,
-            car_number: car_number_bytes,
+            user_name: fixed_text::<64>(user_name),
+            car_number: fixed_text::<16>(car_number),
             car_class_id: 0,
             irating,
-            license_string: license_bytes,
+            license_string: fixed_text::<16>(license_string),
             position: 1,
             class_position: 1,
             lap: 0,
@@ -175,6 +206,8 @@ pub struct TelemetryFrame {
     pub session_laps_remain_ex: i32,
     pub session_time_remain: f64,
     pub session_num: i32,
+    /// Identifies the race server. 0 if the sender does not know it.
+    pub sub_session_id: i32,
     pub on_pit_road: i32,
 
     // Damage
@@ -188,7 +221,8 @@ pub struct TelemetryFrame {
     pub car_left_right: i32,
 
     // Competitor data (array with a variable length)
-    #[deku(update = "self.drivers.len()")]
+    // Deku allocates memory for this count before it reads the drivers, so the count has a limit.
+    #[deku(update = "self.drivers.len()", assert = "*driver_count <= MAX_DRIVERS")]
     pub driver_count: usize,
     #[deku(count = "driver_count")]
     pub drivers: Vec<DriverInfo>,
@@ -239,6 +273,7 @@ impl Default for TelemetryFrame {
             session_laps_remain_ex: 0,
             session_time_remain: 0.0,
             session_num: 0,
+            sub_session_id: 0,
             on_pit_road: 0,
             lr_shockdefl: 0.0,
             rr_shockdefl: 0.0,
@@ -251,6 +286,99 @@ impl Default for TelemetryFrame {
 }
 
 impl TelemetryFrame {
+    /// Reads a frame from an untrusted sender. A float that is not finite becomes 0, and a lap
+    /// count is not more than the value that iRacing uses for "unlimited".
+    pub fn decode(bytes: &[u8]) -> Result<Self, FrameError> {
+        let Some(version) = bytes.first_chunk::<2>() else {
+            return Err(FrameError::Corrupt(format!(
+                "it has only {} bytes",
+                bytes.len()
+            )));
+        };
+        let found = u16::from_le_bytes(*version);
+        if found != PROTOCOL_VERSION {
+            return Err(FrameError::Version { found });
+        }
+        let ((rest, _), mut frame) =
+            Self::from_bytes((bytes, 0)).map_err(|e| FrameError::Corrupt(e.to_string()))?;
+        if !rest.is_empty() {
+            return Err(FrameError::Corrupt(format!(
+                "it has {} extra bytes",
+                rest.len()
+            )));
+        }
+        frame.replace_bad_values();
+        Ok(frame)
+    }
+
+    fn replace_bad_values(&mut self) {
+        let floats = [
+            &mut self.speed,
+            &mut self.rpm,
+            &mut self.throttle,
+            &mut self.brake,
+            &mut self.clutch,
+            &mut self.steering_wheel_angle,
+            &mut self.lap_best_time,
+            &mut self.lap_last_time,
+            &mut self.lap_dist_pct,
+            &mut self.fuel_level,
+            &mut self.fuel_level_pct,
+            &mut self.fuel_max_ltr,
+            &mut self.fuel_use_per_hour,
+            &mut self.fuel_capacity,
+            &mut self.pit_sv_fuel,
+            &mut self.oil_temp,
+            &mut self.water_temp,
+            &mut self.oil_pressure,
+            &mut self.voltage,
+            &mut self.track_temp,
+            &mut self.air_temp,
+            &mut self.track_length_meters,
+            &mut self.lr_shockdefl,
+            &mut self.rr_shockdefl,
+        ];
+        let tires = [
+            &mut self.tire_temps_surface,
+            &mut self.tire_temps_inner,
+            &mut self.tire_temps_middle,
+            &mut self.tire_temps_outer,
+            &mut self.tire_pressure,
+            &mut self.tire_wear,
+        ];
+        let driver_floats = self.drivers.iter_mut().flat_map(|driver| {
+            [
+                &mut driver.lap_dist_pct,
+                &mut driver.lap_best_time,
+                &mut driver.lap_last_time,
+                &mut driver.est_time,
+                &mut driver.class_est_lap_time,
+                &mut driver.speed,
+            ]
+        });
+        floats
+            .into_iter()
+            .chain(tires.into_iter().flatten())
+            .chain(driver_floats)
+            .filter(|value| !value.is_finite())
+            .for_each(|value| *value = 0.0);
+        for value in [&mut self.session_time, &mut self.session_time_remain] {
+            if !value.is_finite() {
+                *value = 0.0;
+            }
+        }
+
+        let laps = [
+            &mut self.lap_current,
+            &mut self.leader_lap,
+            &mut self.session_laps_total,
+            &mut self.session_laps_remain_ex,
+        ];
+        laps.into_iter()
+            .chain(self.drivers.iter_mut().map(|driver| &mut driver.lap))
+            .for_each(|lap| *lap = (*lap).clamp(-1, UNLIMITED_LAPS));
+    }
+
     /// Makes a mock telemetry frame for tests.
     pub fn mock_data(iteration: u64) -> Self {
         let player_idx = 5;
@@ -353,6 +481,7 @@ impl TelemetryFrame {
             session_laps_remain_ex: 50,
             session_time_remain: 3000.0,
             session_num: 0,
+            sub_session_id: 0,
             lr_shockdefl: 0.05,
             rr_shockdefl: 0.04,
             player_car_idx: player_idx,
@@ -363,12 +492,12 @@ impl TelemetryFrame {
     }
 }
 
-/// Returns the current time in milliseconds since the Unix epoch.
+/// Returns the current time in milliseconds since the Unix epoch, or 0 if the clock is before it.
 pub fn current_time_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system time is before the Unix epoch")
+        .unwrap_or_default()
         .as_millis() as u64
 }
 
@@ -421,6 +550,7 @@ mod tests {
             session_laps_remain_ex: 50,
             session_time_remain: 3000.0,
             session_num: 0,
+            sub_session_id: 12_345_678,
             on_pit_road: 0,
             lr_shockdefl: 0.05,
             rr_shockdefl: 0.04,
@@ -454,5 +584,70 @@ mod tests {
         assert_eq!(frame.version, PROTOCOL_VERSION);
         assert_eq!(frame.speed, 0.0);
         assert_eq!(frame.tire_pressure.len(), 4);
+    }
+
+    #[test]
+    fn decode_reads_a_full_frame() {
+        let mut frame = TelemetryFrame::mock_data(100);
+        frame.drivers = vec![DriverInfo::new(1, "Ann", "7", "A 4.50", 3500); MAX_DRIVERS];
+        frame.driver_count = MAX_DRIVERS;
+        let bytes = frame.to_bytes().unwrap();
+        assert!(bytes.len() <= MAX_FRAME_BYTES);
+        assert_eq!(TelemetryFrame::decode(&bytes), Ok(frame));
+    }
+
+    #[test]
+    fn decode_rejects_a_different_version_before_it_reads_the_rest() {
+        assert_eq!(
+            TelemetryFrame::decode(&[3, 0, 1]),
+            Err(FrameError::Version { found: 3 })
+        );
+    }
+
+    #[test]
+    fn decode_rejects_corrupt_bytes() {
+        let bytes = TelemetryFrame::default().to_bytes().unwrap();
+        // The driver count is the last value of a frame with no drivers.
+        let count_start = bytes.len() - size_of::<usize>();
+        let mut huge_count = bytes.clone();
+        huge_count[count_start..].fill(0xFF);
+        let mut extra = bytes.clone();
+        extra.push(0);
+        for corrupt in [&bytes[..1], &bytes[..count_start], &huge_count, &extra] {
+            assert!(
+                matches!(TelemetryFrame::decode(corrupt), Err(FrameError::Corrupt(_))),
+                "{corrupt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_replaces_values_that_are_not_possible() {
+        let mut sent = TelemetryFrame::mock_data(100);
+        let mut expected = sent.clone();
+        sent.fuel_level = f32::NAN;
+        expected.fuel_level = 0.0;
+        sent.session_time = f64::INFINITY;
+        expected.session_time = 0.0;
+        sent.tire_wear[2] = f32::NEG_INFINITY;
+        expected.tire_wear[2] = 0.0;
+        sent.drivers[3].lap_dist_pct = f32::NAN;
+        expected.drivers[3].lap_dist_pct = 0.0;
+        sent.session_laps_total = i32::MAX;
+        expected.session_laps_total = UNLIMITED_LAPS;
+        sent.drivers[3].lap = i32::MIN;
+        expected.drivers[3].lap = -1;
+        assert_eq!(
+            TelemetryFrame::decode(&sent.to_bytes().unwrap()),
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn a_long_name_ends_at_a_character_boundary() {
+        // The 32nd "é" would use bytes 63 and 64, and byte 64 must be zero.
+        let driver = DriverInfo::new(0, &"é".repeat(40), "7", "A 4.50", 0);
+        assert_eq!(driver.get_user_name(), "é".repeat(31));
+        assert_eq!(driver.user_name.len(), 64);
     }
 }

@@ -15,7 +15,7 @@ use gpui_component::plot::{
     AxisLabelSide, AxisText, Curve, Grid, IntoPlot, PathCaches, Plot, PlotAxis, TooltipState,
 };
 
-use super::paint::{Anchor, Painter, pt};
+use super::paint::{Anchor, Painter, pt, rect};
 use super::{Color, GRAY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,9 @@ pub struct Series {
 }
 
 impl Series {
-    pub fn new(name: impl Into<String>, points: Vec<(f64, f64)>, color: Color) -> Self {
+    /// Drops the points that are not finite, because one such point makes gpui drop the full line.
+    pub fn new(name: impl Into<String>, mut points: Vec<(f64, f64)>, color: Color) -> Self {
+        points.retain(|(x, y)| x.is_finite() && y.is_finite());
         let name = name.into();
         Self {
             legend: name.clone(),
@@ -89,6 +91,9 @@ pub struct Range {
 /// Fraction of the data span that the y axis adds above and below the data.
 const Y_PADDING: f64 = 0.05;
 
+/// A span smaller than this part of the values is only the rounding error of `f32` telemetry.
+const MIN_RELATIVE_SPAN: f64 = 1e-6;
+
 /// The axis ranges for the values. Returns `None` when there are no values.
 ///
 /// A range always has a span larger than zero, so that a flat line or a single point can be drawn.
@@ -102,7 +107,7 @@ pub fn axis_range(values: impl IntoIterator<Item = f64>, padding: f64) -> Option
                 Some((lo, hi)) => Some((lo.min(v), hi.max(v))),
             })?;
     let span = max - min;
-    if span <= f64::EPSILON {
+    if span <= (min.abs().max(max.abs()) * MIN_RELATIVE_SPAN).max(f64::EPSILON) {
         let half = (min.abs() * 0.1).max(0.5);
         return Some(Range {
             min: min - half,
@@ -163,8 +168,11 @@ const AXIS_TEXT_COLOR: Color = GRAY;
 const TICK_FONT: f32 = 10.0;
 const LEGEND_FONT: f32 = 11.0;
 const LEGEND_ROW: f32 = 15.0;
+/// Hides the lines behind the legend.
+const LEGEND_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
 const DASH_LENGTH: f32 = 6.0;
 const HOVER_DOT_SIZE: f32 = 7.0;
+const SINGLE_POINT_RADIUS: f32 = 3.0;
 /// Space between the cursor and the tooltip.
 const TOOLTIP_GAP: f32 = 8.0;
 
@@ -245,6 +253,18 @@ impl LapChart {
     ) {
         let caches = PathCaches::for_paint("series", window, cx);
         for (index, series) in self.series.iter().enumerate() {
+            // A line needs two points, so a chart with only one lap would look empty.
+            if let [point] = series.points[..] {
+                if let Some(center) = layout.position(point) {
+                    Painter::new(window, cx).circle(
+                        area.origin + center,
+                        SINGLE_POINT_RADIUS,
+                        series.color,
+                        None,
+                    );
+                }
+                continue;
+            }
             match series.style {
                 LineStyle::Solid => {
                     let x = layout.x.clone();
@@ -279,8 +299,22 @@ impl LapChart {
     }
 
     fn paint_legend(&self, painter: &mut Painter, area: Bounds<Pixels>) {
-        let left = f32::from(area.left());
-        let mut row_center = f32::from(area.top()) + 4.0 + LEGEND_ROW / 2.0;
+        let (left, top) = (f32::from(area.left()), f32::from(area.top()));
+        // The text is wider than this estimate only for wide letters, and it is still readable then.
+        let longest = self.series.iter().map(|s| s.legend.chars().count()).max();
+        let text_width = longest.unwrap_or(0) as f32 * LEGEND_FONT * 0.6;
+        let rows_height = self.series.len() as f32 * LEGEND_ROW;
+        painter.rect_filled(
+            rect(
+                left + 4.0,
+                top + 2.0,
+                left + 32.0 + text_width,
+                top + 6.0 + rows_height,
+            ),
+            3.0,
+            LEGEND_BACKGROUND_COLOR,
+        );
+        let mut row_center = top + 4.0 + LEGEND_ROW / 2.0;
         for series in &self.series {
             painter.line(
                 pt(left + 8.0, row_center),
@@ -484,6 +518,26 @@ mod tests {
     fn axis_range_of_one_value_has_a_span() {
         let r = axis_range([2.5], 0.05).unwrap();
         assert!(r.min < 2.5 && r.max > 2.5);
+    }
+
+    #[test]
+    fn axis_range_does_not_zoom_in_on_rounding_errors() {
+        let range = axis_range([2.5, 2.5 + f64::from(f32::EPSILON)], Y_PADDING).unwrap();
+        assert!(range.max - range.min >= 1.0, "{range:?}");
+    }
+
+    #[test]
+    fn a_series_drops_points_that_are_not_finite() {
+        let points = vec![
+            (1.0, 2.0),
+            (2.0, f64::NAN),
+            (f64::INFINITY, 3.0),
+            (4.0, 5.0),
+        ];
+        assert_eq!(
+            Series::new("Fuel", points, GRAY).points,
+            [(1.0, 2.0), (4.0, 5.0)]
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ impl PitNow {
         let laps_per_stint = laps_after.div_ceil(stops);
 
         let frame = &state.latest_frame;
-        let fuel_after_lap = frame.fuel_level - rate * (1.0 - frame.lap_dist_pct);
+        let fuel_after_lap = frame.fuel_level - rate * (1.0 - state.lap_progress());
         let fuel_at_stop = fuel_after_lap.max(0.0);
         let fuel_to_flag = |rate: f32| laps_after as f32 * rate + extra_liters;
         let need = if fuel_after_lap < 0.0 {
@@ -196,6 +196,17 @@ mod tests {
             let plan = PitNow::new(&state, &RATES, CAPACITY, RESERVE).unwrap();
             assert_eq!(plan.wait_until_lap, wait_until_lap, "{fuel_level} L");
         }
+    }
+
+    /// iRacing can report -1 for a car that is not on the track.
+    #[test]
+    fn a_position_outside_the_lap_is_the_start_of_the_lap() {
+        let mut state = mid_lap_12(22, 10.0);
+        state.latest_frame.lap_dist_pct = -1.0;
+        let plan = PitNow::new(&state, &RATES, CAPACITY, RESERVE).unwrap();
+
+        // The car has 7.5 L at the stop.
+        assert_eq!(plan.fuel_to_add, 35.0);
     }
 
     #[test]

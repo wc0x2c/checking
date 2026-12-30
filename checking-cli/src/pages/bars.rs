@@ -168,6 +168,9 @@ impl BarsPage {
             .child(
                 div()
                     .pl(px(ROW_HEADER_WIDTH + CELL_GAP))
+                    .child(note(
+                        "For the Dallara IR18 on ovals. Other cars have different bars.",
+                    ))
                     .child(note("★: your neutral setting. Blue: push. Red: loose."))
                     .child(note("Roll: roll stiffness, from 2 (soft) to 12 (stiff).")),
             )

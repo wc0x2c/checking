@@ -74,9 +74,10 @@ struct TracePoint {
     x: f64,
     height_mm: [f64; 4],
     speed_kmh: f64,
-    front_bar: f64,
-    rear_bar: f64,
-    weight_jacker: f64,
+    front_bar: Option<f64>,
+    rear_bar: Option<f64>,
+    /// `None` if the car has no weight jacker.
+    weight_jacker: Option<f64>,
 }
 
 /// The samples of one lap, prepared for the chart.
@@ -100,16 +101,16 @@ impl LapTrace {
                 x: lap_percent(sample.lap_fraction, index, samples.len()),
                 height_mm: by_corner(sample.ride_height_mm).map(f64::from),
                 speed_kmh: f64::from(sample.speed_mps * KMH_PER_MPS),
-                front_bar: sample.front_bar.into(),
-                rear_bar: sample.rear_bar.into(),
-                weight_jacker: sample.weight_jacker.into(),
+                front_bar: sample.front_bar.map(f64::from),
+                rear_bar: sample.rear_bar.map(f64::from),
+                weight_jacker: sample.weight_jacker.map(f64::from),
             })
             .collect();
         // The 0 mm line is always on the chart, also when the car stays far above it.
         let heights = points.iter().flat_map(|p| p.height_mm).chain([0.0]);
         let height_range = axis_range(heights, 0.05)?;
         let speed_range = axis_range(points.iter().map(|p| p.speed_kmh), 0.1)?;
-        let weight_jacker = points.iter().map(|p| p.weight_jacker);
+        let weight_jacker = points.iter().filter_map(|p| p.weight_jacker);
         let weight_jacker_range = axis_range(weight_jacker.chain(WEIGHT_JACKER_LIMITS), 0.1)?;
         let dips = std::array::from_fn(|corner| {
             dip_segments(
@@ -125,6 +126,18 @@ impl LapTrace {
             speed_range,
             weight_jacker_range,
         })
+    }
+
+    fn weight_jacker_label(&self) -> &'static str {
+        if self
+            .points
+            .iter()
+            .any(|point| point.weight_jacker.is_some())
+        {
+            "Weight jacker"
+        } else {
+            "This car has no weight jacker"
+        }
     }
 
     /// The index of the point that is nearest to `x`, in %.
@@ -219,17 +232,23 @@ impl LapTraceChart {
     ) {
         let caches = PathCaches::for_paint("lap-trace", window, cx);
         let mut paint_line =
-            |slot: usize, panel: &Panel, color: Color, value: fn(&TracePoint, usize) -> f64| {
+            |slot: usize,
+             panel: &Panel,
+             color: Color,
+             value: fn(&TracePoint, usize) -> Option<f64>| {
                 let x_trace = self.trace.clone();
                 let y_trace = self.trace.clone();
                 let x = panel.x.clone();
                 let y = panel.y.clone();
                 let line = Line::new()
                     .data(0..self.trace.points.len())
-                    .x(move |&index| x.tick(&x_trace.points[index].x))
+                    .x(move |&index| {
+                        x.tick(&x_trace.points[index].x)
+                            .filter(|position| position.is_finite())
+                    })
                     .y(move |&index| {
-                        let value = value(&y_trace.points[index], slot);
-                        if value.is_nan() { None } else { y.tick(&value) }
+                        let value = value(&y_trace.points[index], slot)?;
+                        y.tick(&value).filter(|position| position.is_finite())
                     })
                     .stroke(color)
                     .stroke_width(px(LINE_WIDTH))
@@ -241,11 +260,11 @@ impl LapTraceChart {
             };
         for (index, corner) in CORNERS.iter().enumerate() {
             paint_line(index, &layout.height, corner.color, |point, corner| {
-                point.height_mm[corner]
+                Some(point.height_mm[corner])
             });
         }
         paint_line(CORNERS.len(), &layout.speed, LIGHT_GRAY, |point, _| {
-            point.speed_kmh
+            Some(point.speed_kmh)
         });
         paint_line(
             CORNERS.len() + 1,
@@ -344,7 +363,7 @@ impl Plot for LapTraceChart {
         for (panel, label) in [
             (&layout.height, "mm"),
             (&layout.speed, "km/h"),
-            (&layout.weight_jacker, "Weight jacker"),
+            (&layout.weight_jacker, self.trace.weight_jacker_label()),
         ] {
             painter.text(
                 panel.area.origin + origin + pt(6.0, 0.0),
@@ -382,9 +401,9 @@ impl Plot for LapTraceChart {
             .collect();
         dots.extend(layout.speed.position(hovered.x, hovered.speed_kmh));
         dots.extend(
-            layout
+            hovered
                 .weight_jacker
-                .position(hovered.x, hovered.weight_jacker),
+                .and_then(|value| layout.weight_jacker.position(hovered.x, value)),
         );
         let cross_line = point(
             layout.plots().left() + px(layout.height.x.tick(&hovered.x)?),
@@ -439,15 +458,24 @@ impl Plot for LapTraceChart {
             .row(
                 LIGHT_GRAY,
                 "Weight jacker",
-                format!("{:.0}", hovered.weight_jacker),
+                adjustment_text(hovered.weight_jacker),
             )
             .row(
                 LIGHT_GRAY,
                 "FARB/RARB",
-                format!("{:.0}/{:.0}", hovered.front_bar, hovered.rear_bar),
+                format!(
+                    "{}/{}",
+                    adjustment_text(hovered.front_bar),
+                    adjustment_text(hovered.rear_bar)
+                ),
             );
         Some(tooltip.into_any_element())
     }
+}
+
+/// The value of a bar or of the weight jacker, or a dash if the car does not have it.
+fn adjustment_text(value: Option<f64>) -> String {
+    value.map_or_else(|| "-".to_string(), |value| format!("{value:.0}"))
 }
 
 fn height_text(height_mm: f64) -> String {
@@ -491,9 +519,10 @@ impl Panel {
         }
     }
 
-    /// The position of a value, relative to the chart. A NaN has no position.
+    /// The position of a value, relative to the chart. A value that is NaN or infinite has no
+    /// position.
     fn position(&self, x: f64, y: f64) -> Option<Point<Pixels>> {
-        if y.is_nan() {
+        if !x.is_finite() || !y.is_finite() {
             return None;
         }
         Some(self.area.origin + pt(self.x.tick(&x)?, self.y.tick(&y)?))
@@ -616,9 +645,9 @@ mod tests {
         Sample {
             lap_fraction,
             speed_mps: 100.0,
-            front_bar: 6.0,
-            rear_bar: 4.0,
-            weight_jacker: -20.0,
+            front_bar: Some(6.0),
+            rear_bar: Some(4.0),
+            weight_jacker: Some(-20.0),
             ride_height_mm: Corners {
                 left_front: left_front_mm,
                 right_front: 10.0,
@@ -665,9 +694,9 @@ mod tests {
                 x: 50.0,
                 height_mm: [-1.0, 10.0, 20.0, 30.0],
                 speed_kmh: 360.0,
-                front_bar: 6.0,
-                rear_bar: 4.0,
-                weight_jacker: -20.0,
+                front_bar: Some(6.0),
+                rear_bar: Some(4.0),
+                weight_jacker: Some(-20.0),
             }
         );
         assert_eq!(trace.points.len(), 4);
@@ -679,6 +708,34 @@ mod tests {
         let trace = LapTrace::new(&[sample(0.5, 15.0)]).expect("the lap has samples");
         assert!(trace.height_range.min < 0.0 && trace.height_range.max > 30.0);
         assert_eq!(LapTrace::new(&[]), None);
+    }
+
+    #[test]
+    fn a_car_without_a_weight_jacker_says_so() {
+        let with = sample(0.5, 5.0);
+        let without = Sample {
+            weight_jacker: None,
+            ..with
+        };
+        let label = |sample| {
+            LapTrace::new(&[sample])
+                .expect("the lap has samples")
+                .weight_jacker_label()
+        };
+        assert_eq!(label(with), "Weight jacker");
+        assert_eq!(label(without), "This car has no weight jacker");
+        assert_eq!([Some(-3.0), None].map(adjustment_text), ["-3", "-"]);
+    }
+
+    #[test]
+    fn values_that_are_not_finite_have_no_position() {
+        let trace = LapTrace::new(&[sample(0.5, 5.0)]).expect("the lap has samples");
+        let layout = Layout::new(&trace, CHART_SIZE).expect("the chart has space");
+        assert!(layout.height.position(50.0, 5.0).is_some());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(layout.height.position(50.0, bad), None);
+            assert_eq!(layout.height.position(bad, 5.0), None);
+        }
     }
 
     #[test]

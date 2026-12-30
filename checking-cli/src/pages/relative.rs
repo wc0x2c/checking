@@ -12,6 +12,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 
 use crate::app::AppModel;
 use crate::config::RelativeOverlayConfig;
+use crate::relative::relative_gap;
 use crate::ui::{
     self, CARD_BACKGROUND_COLOR, CARD_LINE_HEIGHT, Color, DARK_GRAY, GRAY, GREEN,
     HEADER_TEXT_COLOR, LIGHT_GRAY, PANEL_BORDER_COLOR, WHITE, YELLOW, heading, num, text,
@@ -32,6 +33,8 @@ const DRIVER_SECTION_HEIGHT: f32 = 320.0;
 const NAME_CHARS: usize = 20;
 
 const BUDDY_COLOR: Color = Color::rgb(100, 200, 100);
+/// The row of the player in the tables.
+const PLAYER_COLOR: Color = Color::rgb(100, 255, 100);
 const WARNING_COLOR: Color = Color::rgb(255, 150, 150);
 
 /// The driver list that a button on this page changes.
@@ -99,6 +102,10 @@ fn info_row(label: &str, value: String) -> Div {
         .child(num(value, 14.0, WHITE).font_weight(gpui::FontWeight::BOLD))
 }
 
+fn yes_no(value: bool) -> String {
+    if value { "Yes" } else { "No" }.to_string()
+}
+
 fn card(border: Color) -> Div {
     ui::frame(CARD_BACKGROUND_COLOR, Some((2.0, border)), 16.0)
         .rounded(px(8.0))
@@ -123,7 +130,7 @@ pub fn render(
         .child(info_row("Session State:", frame.session_state.to_string()))
         .child(info_row("Current Lap:", frame.lap_current.to_string()))
         .child(info_row(
-            "Lap Distance %:",
+            "Lap Position (0 to 1):",
             format!("{:.3}", frame.lap_dist_pct),
         ))
         .child(info_row(
@@ -132,14 +139,14 @@ pub fn render(
         ));
 
     let config_card = card(PANEL_BORDER_COLOR)
-        .child(heading("Relative Overlay Config", 18.0, HEADER_TEXT_COLOR).mb(px(4.0)))
-        .child(info_row("Enabled:", config.window.enabled.to_string()))
-        .child(info_row("Show Minimap:", config.show_minimap.to_string()))
+        .child(heading("Relative Overlay Settings", 18.0, HEADER_TEXT_COLOR).mb(px(4.0)))
+        .child(info_row("Enabled:", yes_no(config.window.enabled)))
+        .child(info_row("Show Minimap:", yes_no(config.show_minimap)))
         .child(info_row(
             "Minimap Mode:",
             format!("{:?}", config.minimap_mode),
         ))
-        .child(info_row("Num Positions:", config.num_positions.to_string()))
+        .child(info_row("Cars to Show:", config.num_positions.to_string()))
         .child(info_row("Buddy List:", config.buddy_list.len().to_string()))
         .child(info_row(
             "Warning List:",
@@ -240,7 +247,11 @@ fn render_list_card(
         .latest_frame
         .drivers
         .iter()
+        .filter(|driver| {
+            driver.car_idx != state.latest_frame.player_car_idx && driver.is_pace_car == 0
+        })
         .map(DriverInfo::get_user_name)
+        .filter(|name| !name.is_empty())
         .filter(|name| !config.buddy_list.contains(name) && !config.warning_list.contains(name))
         .enumerate()
         .map(|(i, name)| {
@@ -311,25 +322,24 @@ fn render_driver_section(state: &AppState) -> Div {
         ))
         .child(text("Possible reasons:", 14.0, LIGHT_GRAY).mt(px(4.0)))
         .child(bullet(
-            "No telemetry data is being received on port 5555",
+            "iRacing is not running, or you are not in a session",
             "•",
         ))
         .child(bullet(
-            "Running on non-Windows platform (iRacing SDK not available)",
+            "This is not the PC that runs iRacing, and no other PC sends telemetry to it",
             "•",
         ))
         .child(bullet(
-            "Session YAML parsing may have failed (check console logs)",
+            "The app cannot read the driver list. See the Errors page.",
             "•",
         ))
-        .child(heading("Expected setup:", 14.0, Color::rgb(150, 200, 255)).mt(px(4.0)))
-        .child(bullet("Run telemetry sender on Windows with iRacing", "→"))
+        .child(heading("What to do:", 14.0, Color::rgb(150, 200, 255)).mt(px(4.0)))
         .child(bullet(
-            "Configure sender to connect to this machine's IP:5555",
+            "On the PC that runs iRacing, start this app and join a session",
             "→",
         ))
         .child(bullet(
-            "Or run this app on Windows with iRacing running",
+            "To show the data on a second PC, see the Sender page",
             "→",
         ))
         .child(
@@ -337,7 +347,7 @@ fn render_driver_section(state: &AppState) -> Div {
                 .flex()
                 .gap(px(6.0))
                 .mt(px(4.0))
-                .child(text("Current Platform:", 14.0, LIGHT_GRAY))
+                .child(text("This PC runs:", 14.0, LIGHT_GRAY))
                 .child(heading(
                     std::env::consts::OS,
                     14.0,
@@ -353,22 +363,11 @@ fn render_driver_section(state: &AppState) -> Div {
         );
     }
 
-    const WIDTHS: [f32; 11] = [
-        50.0, 150.0, 60.0, 50.0, 50.0, 80.0, 80.0, 70.0, 80.0, 80.0, 80.0,
-    ];
+    const WIDTHS: [f32; 10] = [50.0, 170.0, 60.0, 50.0, 50.0, 90.0, 80.0, 80.0, 80.0, 80.0];
     let header = table_row(
         &WIDTHS,
         [
-            "Idx",
-            "Name",
-            "Car #",
-            "Pos",
-            "Lap",
-            "Lap Dist %",
-            "Est Time",
-            "Speed",
-            "Best Lap",
-            "Last Lap",
+            "Idx", "Name", "Car #", "Pos", "Lap", "Lap Pos", "Est Time", "Best Lap", "Last Lap",
             "Pit Road",
         ]
         .into_iter()
@@ -380,14 +379,14 @@ fn render_driver_section(state: &AppState) -> Div {
     sorted.sort_by_key(|d| d.position);
     let lap_time = |t: f32, color: Color| {
         if t > 0.0 {
-            num(format!("{t:.2}s"), 14.0, color)
+            num(format!("{t:.2} s"), 14.0, color)
         } else {
             text("N/A", 14.0, DARK_GRAY)
         }
     };
     let rows = sorted.into_iter().map(|d| {
         let color = if d.car_idx == player_idx {
-            Color::rgb(80, 120, 80)
+            PLAYER_COLOR
         } else {
             LIGHT_GRAY
         };
@@ -401,8 +400,7 @@ fn render_driver_section(state: &AppState) -> Div {
                 num(d.position.to_string(), 14.0, color),
                 num(d.lap.to_string(), 14.0, color),
                 num(format!("{:.3}", d.lap_dist_pct), 14.0, color),
-                num(format!("{:.2}s", d.est_time), 14.0, color),
-                num(format!("{:.1}", d.speed), 14.0, color),
+                num(format!("{:.2} s", d.est_time), 14.0, color),
                 lap_time(d.lap_best_time, color),
                 lap_time(d.lap_last_time, color),
                 text(
@@ -439,24 +437,6 @@ fn render_driver_section(state: &AppState) -> Div {
         )
 }
 
-/// The lap delta and the time delta of `driver` to the player, as the relative overlay used them
-/// before `relative::relative_gap`. This page shows them for debugging.
-pub fn debug_deltas(player: &DriverInfo, driver: &DriverInfo) -> (f32, f32) {
-    let player_track_pos = player.lap as f32 + player.lap_dist_pct;
-    let lap_delta = driver.lap as f32 + driver.lap_dist_pct - player_track_pos;
-    let time_delta = if driver.est_time > 0.0 && player.est_time > 0.0 {
-        driver.est_time - player.est_time
-    } else {
-        let reference = if driver.lap_last_time > 0.0 {
-            driver.lap_last_time
-        } else {
-            driver.lap_best_time.max(0.0)
-        };
-        lap_delta * reference
-    };
-    (lap_delta, time_delta)
-}
-
 fn render_relative_calculations(state: &AppState) -> Option<Div> {
     let frame = &state.latest_frame;
     if frame.drivers.is_empty() {
@@ -483,49 +463,36 @@ fn render_relative_calculations(state: &AppState) -> Option<Div> {
     let mut rows: Vec<_> = frame
         .drivers
         .iter()
-        .map(|d| {
-            let (lap_delta, time_delta) = debug_deltas(player, d);
-            (d, lap_delta, time_delta)
-        })
+        .map(|d| (d, relative_gap(player, d)))
         .collect();
-    rows.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    // The cars in front are first, as in the relative overlay.
+    rows.sort_by(|(_, a), (_, b)| b.time_delta.total_cmp(&a.time_delta));
 
     const WIDTHS: [f32; 6] = [50.0, 150.0, 60.0, 100.0, 100.0, 100.0];
     let header = table_row(
         &WIDTHS,
-        [
-            "Idx",
-            "Name",
-            "Car #",
-            "Lap Delta",
-            "Time Delta",
-            "Track Pos",
-        ]
-        .into_iter()
-        .map(|h| heading(h, 14.0, WHITE))
-        .collect(),
+        ["Idx", "Name", "Car #", "Lap Diff", "Time Gap", "Track Pos"]
+            .into_iter()
+            .map(|h| heading(h, 14.0, WHITE))
+            .collect(),
     );
-    let body = rows.into_iter().map(|(d, lap_delta, time_delta)| {
+    let body = rows.into_iter().map(|(d, gap)| {
+        let time_delta = gap.time_delta;
         let color = if d.car_idx == player.car_idx {
-            Color::rgb(100, 255, 100)
+            PLAYER_COLOR
         } else if time_delta < 0.0 {
             Color::rgb(255, 150, 150) // Behind.
         } else {
             Color::rgb(150, 150, 255) // Ahead.
         };
-        let sign = |v: f32| if v >= 0.0 { "+" } else { "" };
         table_row(
             &WIDTHS,
             vec![
                 num(d.car_idx.to_string(), 14.0, color),
                 text(short_name(&d.get_user_name()), 14.0, color),
                 text(d.get_car_number(), 14.0, color),
-                num(
-                    format!("{}{lap_delta:.3} laps", sign(lap_delta)),
-                    14.0,
-                    color,
-                ),
-                num(format!("{}{time_delta:.2}s", sign(time_delta)), 14.0, color),
+                num(format!("{:+}", gap.lap_diff), 14.0, color),
+                num(format!("{time_delta:+.2} s"), 14.0, color),
                 num(format!("{:.3}", d.lap as f32 + d.lap_dist_pct), 14.0, color),
             ],
         )
@@ -547,7 +514,7 @@ fn render_relative_calculations(state: &AppState) -> Option<Div> {
             ))
             .child(info_row(
                 "Player Est Time:",
-                format!("{:.2}s", player.est_time),
+                format!("{:.2} s", player.est_time),
             ))
             .child(header.mt(px(8.0)))
             .children(body),
