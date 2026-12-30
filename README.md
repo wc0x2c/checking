@@ -21,6 +21,21 @@ $ cargo install checking-cli --locked
 
 Or download the Windows binary from [github releases](https://github.com/wc0x2c/checking/releases).
 
+## Overlays
+Turn on each overlay on the Options page. Unlock the overlays there to move them.
+
+| Overlay | Contents |
+|---------|----------|
+| Laps Remaining | Laps to the end of the race |
+| Fuel to Add | Fuel that the pit menu adds, and the fuel that each strategy needs |
+| AVG, PUSH, LOW and MAX Laps Left | Laps on the current fuel, and the spare or missing fuel at the finish. Each strategy has its own overlay. |
+| Relative Standings | Time gaps to the cars near you on the track, with a minimap |
+| Pedal Inputs | Graph of the throttle, brake and clutch for the last 20 seconds. You can change the time. |
+| Radar Left and Radar Right | Position of a car that is alongside |
+
+On Windows, the app can also make one wheel button press move the weight jacker
+many steps. Set the buttons on the Options page.
+
 ## Crates
 You can use the libraries to read iRacing telemetry in your own tool.
 
