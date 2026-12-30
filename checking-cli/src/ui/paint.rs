@@ -102,31 +102,29 @@ impl<'a> Painter<'a> {
         self.polyline(&[from, to], width, color);
     }
 
-    /// A line with dashes of `dash` px and gaps of the same length.
-    pub fn dashed_line(
+    pub fn polyline(&mut self, points: &[Point<Pixels>], width: f32, color: Color) {
+        self.stroke(PathBuilder::stroke(px(width)), points, color);
+    }
+
+    /// A polyline with dashes of `dash` px and gaps of the same length.
+    pub fn dashed_polyline(
         &mut self,
-        from: Point<Pixels>,
-        to: Point<Pixels>,
+        points: &[Point<Pixels>],
         width: f32,
         dash: f32,
         color: Color,
     ) {
-        let mut builder = PathBuilder::stroke(px(width)).dash_array(&[px(dash)]);
-        builder.move_to(from);
-        builder.line_to(to);
-        if let Ok(path) = builder.build() {
-            self.window.paint_path(path, color);
-        }
+        let builder = PathBuilder::stroke(px(width)).dash_array(&[px(dash)]);
+        self.stroke(builder, points, color);
     }
 
-    pub fn polyline(&mut self, points: &[Point<Pixels>], width: f32, color: Color) {
-        let Some((first, rest)) = points.split_first() else {
+    fn stroke(&mut self, mut builder: PathBuilder, points: &[Point<Pixels>], color: Color) {
+        let [first, rest @ ..] = points else {
             return;
         };
         if rest.is_empty() {
             return;
         }
-        let mut builder = PathBuilder::stroke(px(width));
         builder.move_to(*first);
         for p in rest {
             builder.line_to(*p);

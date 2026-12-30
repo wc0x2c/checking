@@ -14,7 +14,7 @@ use crate::cards::{self, CardRate, LAPS_LEFT_SIZE_TAB};
 use crate::overlay::laps_remaining_text;
 use crate::strategy::StrategyOutcome;
 use crate::ui::paint::{Anchor, Painter, edges, pt, rect};
-use crate::ui::plot::{self, Marker, Plot, Series};
+use crate::ui::plot::{self, LapChart, Marker, Series};
 use crate::ui::{
     self, AVG_COLOR, CAUTION_TEXT_COLOR, CardFill, Color, GRAY, HEADER_TEXT_COLOR, LOW_COLOR,
     MAX_COLOR, PIT_COLOR, PUSH_COLOR, RED, WHITE, num, text,
@@ -303,7 +303,12 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
         state.lap_data.first().map_or(1, |l| l.lap_number),
         state.lap_data.last().map_or(1, |l| l.lap_number),
     );
-    let flat = |rate: f32| vec![(min_lap as f64, rate as f64), (max_lap as f64, rate as f64)];
+    // One point for each lap, so that the tooltip shows the rate on all laps.
+    let flat = |rate: f32| -> Vec<(f64, f64)> {
+        (min_lap..=max_lap)
+            .map(|lap| (lap as f64, rate as f64))
+            .collect()
+    };
     let mut series = vec![
         Series::new(
             "Fuel/Lap",
@@ -323,7 +328,8 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
     ] {
         if let Some(rate) = rate {
             series.push(
-                Series::new(format!("{name} {rate:.3}L"), flat(rate), color)
+                Series::new(name, flat(rate), color)
+                    .legend(format!("{name} {rate:.3}L"))
                     .width(2.5)
                     .dashed(),
             );
@@ -352,10 +358,12 @@ fn render_fuel_chart(state: &AppState, rates: &crate::strategy::Rates, total_lap
     frame
         .child(ui::heading("📈 FUEL USAGE PER LAP", 16.0, HEADER_TEXT_COLOR).mb(px(4.0)))
         .child(
-            Plot {
+            LapChart {
+                id: "fuel-per-lap".into(),
                 series,
                 markers,
-                ..Plot::default()
+                x_label: None,
+                y_label: None,
             }
             .render(CHART_HEIGHT),
         )

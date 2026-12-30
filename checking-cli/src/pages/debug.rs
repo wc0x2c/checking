@@ -3,7 +3,7 @@
 use checking_fuel::AppState;
 use gpui::{Div, IntoElement, ParentElement, Styled, div, px};
 
-use crate::ui::plot::{Marker, Plot, Series};
+use crate::ui::plot::{LapChart, Marker, Series};
 use crate::ui::{
     self, AVG_COLOR, Color, GRAY, GREEN, LIGHT_BLUE, LIGHT_GRAY, LOW_COLOR, MAX_COLOR, PUSH_COLOR,
     RED, WHITE, YELLOW, heading, num, text,
@@ -64,7 +64,8 @@ pub fn render(state: &AppState) -> impl IntoElement {
         })
         .collect();
 
-    let estimates = Plot {
+    let estimates = LapChart {
+        id: "fuel-estimates".into(),
         series: vec![
             Series::new("Actual", points(|s| s.fuel_used), GRAY).width(2.0),
             Series::new("LOW", points(|s| s.low_estimate), LOW_COLOR),
@@ -76,7 +77,8 @@ pub fn render(state: &AppState) -> impl IntoElement {
         x_label: Some("Lap".into()),
         y_label: Some("L/Lap".into()),
     };
-    let fuel_level = Plot {
+    let fuel_level = LapChart {
+        id: "fuel-level".into(),
         series: vec![Series::new(
             "Fuel Level",
             points(|s| Some(s.fuel_level_at_start)),

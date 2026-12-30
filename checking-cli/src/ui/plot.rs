@@ -1,11 +1,21 @@
 //! A line chart with a lap axis: data lines, flat reference lines and vertical markers.
 //!
-//! It replaces `egui_plot`. The fuel charts do not need zoom or pan, so the chart fits the axes to
-//! the data in each frame.
+//! It uses the scales, grid, axes, lines and tooltip of `gpui-component`. The `LineChart` of that
+//! crate does not fit, because it draws one line and puts the points at equal distances. The fuel
+//! charts have many lines, and a lap without a value must keep its space on the axis.
 
-use gpui::{Div, IntoElement, ParentElement, Styled, canvas, div, px};
+use gpui::{
+    AnyElement, App, Bounds, Div, ElementId, IntoElement, ParentElement, Pixels, Point, Size,
+    Styled, TextAlign, Window, div, point, px, size,
+};
+use gpui_component::plot::scale::{Scale, ScaleLinear};
+use gpui_component::plot::shape::Line;
+use gpui_component::plot::tooltip::{CrossLine, Dot, Tooltip};
+use gpui_component::plot::{
+    AxisLabelSide, AxisText, Curve, Grid, IntoPlot, PathCaches, Plot, PlotAxis, TooltipState,
+};
 
-use super::paint::{Anchor, Painter, edges, pt};
+use super::paint::{Anchor, Painter, pt};
 use super::{Color, GRAY};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,25 +24,36 @@ pub enum LineStyle {
     Dashed,
 }
 
-/// One line of the chart. A series with a name shows in the legend.
+/// One line of the chart.
 #[derive(Clone, Debug)]
 pub struct Series {
-    pub name: Option<String>,
-    pub points: Vec<(f64, f64)>,
-    pub color: Color,
-    pub width: f32,
-    pub style: LineStyle,
+    /// The name in the tooltip.
+    name: String,
+    /// The text in the legend.
+    legend: String,
+    points: Vec<(f64, f64)>,
+    color: Color,
+    width: f32,
+    style: LineStyle,
 }
 
 impl Series {
     pub fn new(name: impl Into<String>, points: Vec<(f64, f64)>, color: Color) -> Self {
+        let name = name.into();
         Self {
-            name: Some(name.into()),
+            legend: name.clone(),
+            name,
             points,
             color,
             width: 1.5,
             style: LineStyle::Solid,
         }
+    }
+
+    /// Replaces the text in the legend, which is the name by default.
+    pub fn legend(mut self, legend: impl Into<String>) -> Self {
+        self.legend = legend.into();
+        self
     }
 
     pub fn width(mut self, width: f32) -> Self {
@@ -44,6 +65,10 @@ impl Series {
         self.style = LineStyle::Dashed;
         self
     }
+
+    fn value_at(&self, lap: f64) -> Option<f64> {
+        self.points.iter().find(|p| p.0 == lap).map(|p| p.1)
+    }
 }
 
 /// A vertical line at one x value, for example a pit lap.
@@ -54,26 +79,11 @@ pub struct Marker {
     pub width: f32,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct Plot {
-    pub series: Vec<Series>,
-    pub markers: Vec<Marker>,
-    pub x_label: Option<String>,
-    pub y_label: Option<String>,
-}
-
 /// A closed range of axis values.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Range {
     pub min: f64,
     pub max: f64,
-}
-
-impl Range {
-    /// The position of `value` in the range, from 0.0 at `min` to 1.0 at `max`.
-    pub fn fraction(&self, value: f64) -> f64 {
-        (value - self.min) / (self.max - self.min)
-    }
 }
 
 /// Fraction of the data span that the y axis adds above and below the data.
@@ -154,76 +164,158 @@ const TICK_FONT: f32 = 10.0;
 const LEGEND_FONT: f32 = 11.0;
 const LEGEND_ROW: f32 = 15.0;
 const DASH_LENGTH: f32 = 6.0;
+const HOVER_DOT_SIZE: f32 = 7.0;
+/// Space between the cursor and the tooltip.
+const TOOLTIP_GAP: f32 = 8.0;
 
-impl Plot {
+#[derive(Clone, Debug, IntoPlot)]
+pub struct LapChart {
+    /// Keeps the hover state between frames. It must be unique on the page.
+    pub id: ElementId,
+    pub series: Vec<Series>,
+    pub markers: Vec<Marker>,
+    pub x_label: Option<String>,
+    pub y_label: Option<String>,
+}
+
+impl LapChart {
     /// The chart as an element of `height` px. It fills the width of its parent.
     pub fn render(self, height: f32) -> Div {
-        div().w_full().h(px(height)).child(
-            canvas(
-                |_, _, _| {},
-                move |bounds, _, window, cx| {
-                    self.paint(&mut Painter::new(window, cx), edges(bounds))
-                },
-            )
-            .size_full(),
-        )
+        div().w_full().h(px(height)).child(self)
     }
 
-    fn paint(&self, painter: &mut Painter, (left, top, right, bottom): (f32, f32, f32, f32)) {
-        let x_values = self
+    /// The laps that have a point in one or more series, in order.
+    fn laps(&self) -> Vec<f64> {
+        let mut laps: Vec<f64> = self
             .series
             .iter()
             .flat_map(|s| s.points.iter().map(|p| p.0))
-            .chain(self.markers.iter().map(|m| m.x));
-        let y_values = self
-            .series
-            .iter()
-            .flat_map(|s| s.points.iter().map(|p| p.1));
-        let (Some(x_range), Some(y_range)) =
-            (axis_range(x_values, 0.0), axis_range(y_values, Y_PADDING))
-        else {
+            .collect();
+        laps.sort_by(f64::total_cmp);
+        laps.dedup();
+        laps
+    }
+
+    fn paint_axes(&self, layout: &Layout, area: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        // Laps are integers, so the x step is never smaller than 1.
+        let x_step = nice_step(layout.x_range.max - layout.x_range.min, 8).max(1.0);
+        let x_ticks: Vec<(f64, f32)> = ticks(layout.x_range, x_step)
+            .into_iter()
+            .filter_map(|x| Some((x, layout.x.tick(&x)?)))
+            .collect();
+        let y_step = nice_step(layout.y_range.max - layout.y_range.min, 5);
+        let y_decimals = tick_decimals(y_step);
+        let y_ticks: Vec<(f64, f32)> = ticks(layout.y_range, y_step)
+            .into_iter()
+            .filter_map(|y| Some((y, layout.y.tick(&y)?)))
+            .collect();
+
+        Grid::new()
+            .x(x_ticks.iter().map(|&(_, position)| px(position)))
+            .y(y_ticks.iter().map(|&(_, position)| px(position)))
+            .stroke(GRID_COLOR)
+            .paint(&area, window);
+        let label = |text: String, position: f32, align: TextAlign| {
+            AxisText::new(text, px(position), AXIS_TEXT_COLOR.into())
+                .font_size(px(TICK_FONT))
+                .align(align)
+        };
+        PlotAxis::new()
+            .x(area.size.height)
+            .x_axis(false)
+            .x_label(
+                x_ticks
+                    .iter()
+                    .map(|&(x, position)| label(format!("{x:.0}"), position, TextAlign::Center)),
+            )
+            .y(px(-4.0))
+            .y_label_side(AxisLabelSide::Start)
+            .y_label(y_ticks.iter().map(|&(y, position)| {
+                label(format!("{y:.y_decimals$}"), position, TextAlign::Right)
+            }))
+            .paint(&area, window, cx);
+    }
+
+    fn paint_series(
+        &self,
+        layout: &Layout,
+        area: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let caches = PathCaches::for_paint("series", window, cx);
+        for (index, series) in self.series.iter().enumerate() {
+            match series.style {
+                LineStyle::Solid => {
+                    let x = layout.x.clone();
+                    let y = layout.y.clone();
+                    let line = Line::new()
+                        .data(series.points.iter().copied())
+                        .x(move |p| x.tick(&p.0))
+                        .y(move |p| y.tick(&p.1))
+                        .stroke(series.color)
+                        .stroke_width(px(series.width))
+                        .curve(Curve::Linear);
+                    caches.update(cx, |caches, _| {
+                        line.paint_cached(&area, caches.slot(index), window);
+                    });
+                }
+                // `Line` has no dashes.
+                LineStyle::Dashed => {
+                    let points: Vec<_> = series
+                        .points
+                        .iter()
+                        .filter_map(|&p| Some(area.origin + layout.position(p)?))
+                        .collect();
+                    Painter::new(window, cx).dashed_polyline(
+                        &points,
+                        series.width,
+                        DASH_LENGTH,
+                        series.color,
+                    );
+                }
+            }
+        }
+    }
+
+    fn paint_legend(&self, painter: &mut Painter, area: Bounds<Pixels>) {
+        let left = f32::from(area.left());
+        let mut row_center = f32::from(area.top()) + 4.0 + LEGEND_ROW / 2.0;
+        for series in &self.series {
+            painter.line(
+                pt(left + 8.0, row_center),
+                pt(left + 22.0, row_center),
+                2.0,
+                series.color,
+            );
+            painter.text(
+                pt(left + 28.0, row_center),
+                Anchor::LeftCenter,
+                series.legend.clone(),
+                LEGEND_FONT,
+                series.color,
+            );
+            row_center += LEGEND_ROW;
+        }
+    }
+}
+
+impl Plot for LapChart {
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        let Some(layout) = Layout::new(self, bounds.size) else {
             return;
         };
+        let area = layout.area + bounds.origin;
+        self.paint_axes(&layout, area, window, cx);
 
-        let plot_left = left + MARGIN_LEFT;
-        let plot_right = right - MARGIN_RIGHT;
-        let plot_top = top + MARGIN_TOP;
-        let plot_bottom = bottom - MARGIN_BOTTOM;
-        if plot_right <= plot_left || plot_bottom <= plot_top {
-            return;
-        }
-        let to_x = |x: f64| plot_left + (plot_right - plot_left) * x_range.fraction(x) as f32;
-        let to_y = |y: f64| plot_bottom - (plot_bottom - plot_top) * y_range.fraction(y) as f32;
-
-        let y_step = nice_step(y_range.max - y_range.min, 5);
-        let y_decimals = tick_decimals(y_step);
-        for y in ticks(y_range, y_step) {
-            let sy = to_y(y);
-            painter.line(pt(plot_left, sy), pt(plot_right, sy), 1.0, GRID_COLOR);
-            painter.text(
-                pt(plot_left - 6.0, sy),
-                Anchor::RightCenter,
-                format!("{y:.y_decimals$}"),
-                TICK_FONT,
-                AXIS_TEXT_COLOR,
-            );
-        }
-        // Laps are integers, so the x step is never smaller than 1.
-        let x_step = nice_step(x_range.max - x_range.min, 8).max(1.0);
-        for x in ticks(x_range, x_step) {
-            let sx = to_x(x);
-            painter.line(pt(sx, plot_top), pt(sx, plot_bottom), 1.0, GRID_COLOR);
-            painter.text(
-                pt(sx, plot_bottom + 4.0),
-                Anchor::CenterTop,
-                format!("{x:.0}"),
-                TICK_FONT,
-                AXIS_TEXT_COLOR,
-            );
-        }
+        let mut painter = Painter::new(window, cx);
         if let Some(label) = &self.x_label {
             painter.text(
-                pt(plot_right, bottom),
+                point(area.right(), bounds.bottom()),
                 Anchor::RightBottom,
                 label.clone(),
                 TICK_FONT,
@@ -232,64 +324,137 @@ impl Plot {
         }
         if let Some(label) = &self.y_label {
             painter.text(
-                pt(left, top),
+                bounds.origin,
                 Anchor::LeftTop,
                 label.clone(),
                 TICK_FONT,
                 AXIS_TEXT_COLOR,
             );
         }
-
         for marker in &self.markers {
-            let sx = to_x(marker.x);
+            let Some(x) = layout.x.tick(&marker.x) else {
+                continue;
+            };
+            let x = area.left() + px(x);
             painter.line(
-                pt(sx, plot_top),
-                pt(sx, plot_bottom),
+                point(x, area.top()),
+                point(x, area.bottom()),
                 marker.width,
                 marker.color,
             );
         }
 
-        for series in &self.series {
-            let points: Vec<_> = series
-                .points
-                .iter()
-                .map(|&(x, y)| pt(to_x(x), to_y(y)))
-                .collect();
-            match series.style {
-                LineStyle::Solid => painter.polyline(&points, series.width, series.color),
-                LineStyle::Dashed => {
-                    for pair in points.windows(2) {
-                        painter.dashed_line(
-                            pair[0],
-                            pair[1],
-                            series.width,
-                            DASH_LENGTH,
-                            series.color,
-                        );
-                    }
-                }
-            }
-        }
+        self.paint_series(&layout, area, window, cx);
+        self.paint_legend(&mut Painter::new(window, cx), area);
+    }
 
-        let mut legend_y = plot_top + 4.0;
-        for series in &self.series {
-            let Some(name) = &series.name else { continue };
-            painter.line(
-                pt(plot_left + 8.0, legend_y + LEGEND_ROW / 2.0),
-                pt(plot_left + 22.0, legend_y + LEGEND_ROW / 2.0),
-                2.0,
-                series.color,
-            );
-            painter.text(
-                pt(plot_left + 28.0, legend_y + LEGEND_ROW / 2.0),
-                Anchor::LeftCenter,
-                name.clone(),
-                LEGEND_FONT,
-                series.color,
-            );
-            legend_y += LEGEND_ROW;
+    fn tooltip_state(
+        &self,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _cx: &App,
+    ) -> Option<TooltipState> {
+        let layout = Layout::new(self, bounds.size)?;
+        if !layout.area.contains(&position) {
+            return None;
         }
+        let laps = self.laps();
+        let index = layout.nearest_lap(&laps, position.x)?;
+        let lap = laps[index];
+        let cross_line = point(
+            layout.area.left() + px(layout.x.tick(&lap)?),
+            layout.area.top(),
+        );
+        let dots = self
+            .series
+            .iter()
+            .filter_map(|s| layout.position((lap, s.value_at(lap)?)))
+            .map(|dot| layout.area.origin + dot)
+            .collect();
+        Some(TooltipState::new(index, cross_line, dots))
+    }
+
+    fn tooltip(
+        &self,
+        state: &TooltipState,
+        cursor: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<AnyElement> {
+        // The state stays for the fade after the cursor leaves, and the laps can change before the
+        // fade ends.
+        let lap = *self.laps().get(state.index)?;
+        let area = Layout::new(self, bounds.size)?.area;
+        let hovered: Vec<(&Series, f64)> = self
+            .series
+            .iter()
+            .filter_map(|s| Some((s, s.value_at(lap)?)))
+            .collect();
+        let tooltip = Tooltip::new(cursor, bounds.size)
+            .gap(px(TOOLTIP_GAP))
+            .cross_line(
+                CrossLine::new(state.cross_line).span(area.top().into(), area.size.height.into()),
+            )
+            .dots(state.dots.iter().zip(&hovered).map(|(&dot, (series, _))| {
+                Dot::new(dot)
+                    .size(px(HOVER_DOT_SIZE))
+                    .fill(series.color.into())
+            }))
+            .title(format!("Lap {lap:.0}"));
+        let tooltip = hovered.iter().fold(tooltip, |tooltip, (series, value)| {
+            tooltip.row(series.color, series.name.clone(), format!("{value:.3} L"))
+        });
+        Some(tooltip.into_any_element())
+    }
+}
+
+/// Where the axes and the values of a chart go.
+struct Layout {
+    /// The area inside the margins, relative to the top left corner of the chart.
+    area: Bounds<Pixels>,
+    x_range: Range,
+    y_range: Range,
+    /// The scales give positions relative to `area`.
+    x: ScaleLinear<f64>,
+    y: ScaleLinear<f64>,
+}
+
+impl Layout {
+    /// Returns `None` when the chart has no values or is smaller than its margins.
+    fn new(chart: &LapChart, chart_size: Size<Pixels>) -> Option<Self> {
+        let points = || chart.series.iter().flat_map(|s| s.points.iter());
+        let marker_laps = chart.markers.iter().map(|m| m.x);
+        let x_range = axis_range(points().map(|p| p.0).chain(marker_laps), 0.0)?;
+        let y_range = axis_range(points().map(|p| p.1), Y_PADDING)?;
+
+        let width = f32::from(chart_size.width) - MARGIN_LEFT - MARGIN_RIGHT;
+        let height = f32::from(chart_size.height) - MARGIN_TOP - MARGIN_BOTTOM;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            area: Bounds::new(pt(MARGIN_LEFT, MARGIN_TOP), size(px(width), px(height))),
+            x_range,
+            y_range,
+            x: ScaleLinear::new([x_range.min, x_range.max], [0.0, width]),
+            y: ScaleLinear::new([y_range.min, y_range.max], [height, 0.0]),
+        })
+    }
+
+    /// The position of a data point, relative to `area`.
+    fn position(&self, (x, y): (f64, f64)) -> Option<Point<Pixels>> {
+        Some(pt(self.x.tick(&x)?, self.y.tick(&y)?))
+    }
+
+    /// The index of the lap that is nearest to `x`, which is relative to the chart.
+    fn nearest_lap(&self, laps: &[f64], x: Pixels) -> Option<usize> {
+        let x = f32::from(x - self.area.left());
+        laps.iter()
+            .enumerate()
+            .filter_map(|(index, lap)| Some((index, (self.x.tick(lap)? - x).abs())))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(index, _)| index)
     }
 }
 
@@ -360,6 +525,85 @@ mod tests {
         assert_eq!(tick_decimals(5.0), 0);
         assert_eq!(tick_decimals(0.5), 1);
         assert_eq!(tick_decimals(0.02), 2);
+    }
+
+    /// The area of this chart is 100 x 100 px at (52, 8). Lap 3 has no fuel value.
+    const CHART_SIZE: Size<Pixels> = Size {
+        width: px(MARGIN_LEFT + 100.0 + MARGIN_RIGHT),
+        height: px(MARGIN_TOP + 100.0 + MARGIN_BOTTOM),
+    };
+
+    fn chart_with_a_skipped_lap() -> LapChart {
+        LapChart {
+            id: "test".into(),
+            series: vec![
+                Series::new("Fuel", vec![(1.0, 2.0), (2.0, 3.0), (5.0, 4.0)], GRAY),
+                Series::new("AVG", (1..=5).map(|x| (x as f64, 3.0)).collect(), GRAY),
+            ],
+            markers: vec![],
+            x_label: None,
+            y_label: None,
+        }
+    }
+
+    #[test]
+    fn laps_are_the_sorted_laps_of_all_series() {
+        assert_eq!(
+            chart_with_a_skipped_lap().laps(),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0]
+        );
+    }
+
+    #[test]
+    fn a_skipped_lap_has_no_value() {
+        let chart = chart_with_a_skipped_lap();
+        assert_eq!(chart.series[0].value_at(3.0), None);
+        assert_eq!(chart.series[0].value_at(5.0), Some(4.0));
+    }
+
+    #[test]
+    fn layout_puts_laps_at_their_lap_number() {
+        let layout = Layout::new(&chart_with_a_skipped_lap(), CHART_SIZE).unwrap();
+        let x: Vec<_> = [1.0, 2.0, 5.0]
+            .iter()
+            .map(|lap| layout.x.tick(lap))
+            .collect();
+        assert_eq!(x, vec![Some(0.0), Some(25.0), Some(100.0)]);
+        // The y axis goes up, so a larger value is nearer to the top.
+        assert!(layout.y.tick(&4.0) < layout.y.tick(&2.0));
+    }
+
+    #[test]
+    fn layout_includes_the_markers() {
+        let mut chart = chart_with_a_skipped_lap();
+        chart.markers.push(Marker {
+            x: 9.0,
+            color: GRAY,
+            width: 1.0,
+        });
+        let layout = Layout::new(&chart, CHART_SIZE).unwrap();
+        assert_eq!(layout.x_range, Range { min: 1.0, max: 9.0 });
+    }
+
+    #[test]
+    fn layout_without_values_or_space_is_none() {
+        let mut chart = chart_with_a_skipped_lap();
+        assert!(Layout::new(&chart, size(px(MARGIN_LEFT), px(200.0))).is_none());
+        assert!(Layout::new(&chart, size(px(200.0), px(MARGIN_BOTTOM))).is_none());
+        chart.series.clear();
+        assert!(Layout::new(&chart, CHART_SIZE).is_none());
+    }
+
+    #[test]
+    fn nearest_lap_is_relative_to_the_chart() {
+        let chart = chart_with_a_skipped_lap();
+        let layout = Layout::new(&chart, CHART_SIZE).unwrap();
+        let laps = chart.laps();
+        let nearest = |x: f32| layout.nearest_lap(&laps, px(MARGIN_LEFT + x));
+        assert_eq!(nearest(0.0), Some(0));
+        assert_eq!(nearest(30.0), Some(1));
+        assert_eq!(nearest(99.0), Some(4));
+        assert_eq!(layout.nearest_lap(&[], px(60.0)), None);
     }
 
     proptest! {
