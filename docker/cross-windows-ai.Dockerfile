@@ -2,14 +2,13 @@
 #
 # The stock ghcr.io/cross-rs/x86_64-pc-windows-gnu image has mingw-w64 from
 # 2018 (GCC 7.3). This image uses the Arch mingw-w64-gcc 16.x package, which
-# has Windows 10 headers. The `windows` just recipe uses this image, because
-# the host build scripts cached in ./target need its glibc version.
+# has Windows 10 headers and the `synchronization` library that gpui links.
 #
 # This image only builds the Windows exe and does not run it, so it does not
 # need wine.
 FROM archlinux:latest
 
-RUN pacman -Sy --noconfirm \
+RUN pacman -Syu --noconfirm \
         mingw-w64-gcc \
         mingw-w64-headers \
         mingw-w64-crt \

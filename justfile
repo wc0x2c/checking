@@ -1,13 +1,6 @@
 # Run `just cross-image` one time before the first build.
 windows profile="release": gpui-shaders
-    # cargo clean
-    # This recipe uses the custom image and not the stock image that Cross.toml
-    # names. Cargo caches host build scripts in ./target. A build script that
-    # the Arch image compiles links against a newer glibc, so it cannot run in
-    # the stock image. With the stock image and these cached build scripts,
-    # `ring` fails with "GLIBC_2.28 not found".
     GPUI_SHADERS_DIR={{shaders_dir}} \
-    CROSS_TARGET_X86_64_PC_WINDOWS_GNU_IMAGE=checking-cross-win-ai:latest \
         cross build --profile {{profile}} --target x86_64-pc-windows-gnu --bins
 
 # Copy a test build to the share. `name` is the file name there, because Windows locks a program that
@@ -77,11 +70,8 @@ publish *args:
 
 windows_target := "x86_64-pc-windows-gnu"
 
-# This recipe uses the image that Cross.toml names. If the stock image fails
-# with "GLIBC_2.28 not found", set CROSS_TARGET_X86_64_PC_WINDOWS_GNU_IMAGE as
-# the `windows` recipe does.
 # Build the Windows binary that a release attaches, in target/x86_64-pc-windows-gnu/dist/.
-dist: gpui-shaders
+dist: cross-image gpui-shaders
     GPUI_SHADERS_DIR={{shaders_dir}} cross build --locked --profile dist --target {{windows_target}} --bin checking
 
 # The zip holds the Windows binary, the README and the licenses.
