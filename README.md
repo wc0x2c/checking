@@ -9,6 +9,9 @@
 An iRacing telemetry app and overlay. It shows the fuel strategy, the relative
 and a radar of the cars alongside.
 
+It also has [tools for the Dallara IR18](#dallara-ir18-tools) on ovals: an
+anti-roll bar chart, ride height graphs and weight jacker buttons.
+
 The app reads the iRacing shared memory on the Windows machine that runs
 iRacing. It sends the telemetry over TCP to port 5555, so the GUI can run on
 the same machine or on a second machine.
@@ -70,18 +73,17 @@ Locked overlays show only while the app gets data from iRacing.
 | Pedal Inputs | Graph of the throttle, brake and clutch for the last 20 seconds. You can change the time. |
 | Radar Left and Radar Right | Position of a car that is alongside |
 
-On Windows, the app can also make one wheel button press move the weight jacker
-many steps. Set the buttons on the Options page. The app sends the keys only
-while iRacing has the focus.
+## Dallara IR18 tools
+These tools are made for the Dallara IR18 on ovals.
 
-## Setup pages
-The main window has two pages that help with the car setup. They are made for
-the Dallara IR18 on ovals.
-
-| Page | Contents |
+| Tool | Contents |
 |------|----------|
-| Bars | Grid of all the front and rear anti-roll bar settings, from very loose to heavy push. Save the setting where your car feels neutral, and the grid shows the others relative to it. |
-| Telemetry | Ride height of each corner over a lap, with the speed and the weight jacker. A table shows how many times each corner went to 0 mm or less on each lap. |
+| Bars page | Grid of all the front and rear anti-roll bar settings, from very loose to heavy push. Save the setting where your car feels neutral, and the grid shows the others relative to it. |
+| Telemetry page | Ride height of each corner over a lap, with the speed and the weight jacker. A table shows how many times each corner went to 0 mm or less on each lap. |
+| Weight jacker buttons | One wheel button press moves the weight jacker many steps. Set the buttons on the Options page. |
+
+The weight jacker buttons work only on Windows, and the app sends the keys only
+while iRacing has the focus.
 
 The Telemetry page reads the `.ibt` files in `Documents\iRacing\telemetry`. To
 record one, push Alt+L in the car. When you leave the car, click Refresh.
