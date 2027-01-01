@@ -12,9 +12,7 @@ and a radar of the cars alongside.
 It also has [tools for the Dallara IR18](#dallara-ir18-tools) on ovals: an
 anti-roll bar chart, ride height graphs and weight jacker buttons.
 
-The app reads the iRacing shared memory on the Windows machine that runs
-iRacing. It sends the telemetry over TCP to port 5555, so the GUI can run on
-the same machine or on a second machine.
+Run it on the Windows computer that runs iRacing.
 
 ## Installation
 Download the Windows zip from [github releases](https://github.com/wc0x2c/checking/releases),
@@ -29,31 +27,12 @@ $ cargo install checking-cli --locked
 The build needs Rust 1.101 or later. On Windows, it also needs the Windows SDK,
 because `fxc.exe` compiles the shaders.
 
-On Linux, the app shows telemetry from a Windows computer. To install the
-libraries that the build needs on Ubuntu:
+On Linux, the app shows telemetry from a Windows computer. The Sender page tells
+how to connect the two. To install the libraries that the build needs on Ubuntu:
 ```
 $ sudo apt install gcc pkg-config libfontconfig1-dev \
     libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 ```
-
-## First session
-1. Start `checking.exe`, and then go on track in iRacing. The status row turns
-   green when telemetry arrives.
-2. Turn on the overlays on the Options page. Run iRacing in a window or in a
-   borderless window, because an overlay cannot show above exclusive full screen.
-3. Drive some green laps. The fuel numbers show after two or three laps. Laps
-   with a yellow flag or a pit stop do not count.
-
-## A second computer
-1. On the iRacing computer, change an option on the Options page, because the
-   first change makes the settings file. Then close the app.
-2. In `%APPDATA%\checking\overlay_config.toml`, set `sender_target` to the address
-   of the second computer, for example `sender_target = "192.168.1.20:5555"`.
-3. On the second computer, let the firewall accept TCP port 5555.
-4. Start the same version of the app on both computers.
-
-The connection has no password and no encryption, so use it only on a network
-that you trust.
 
 ## Problems
 The Errors page shows problems with the connection and the settings. The log is
