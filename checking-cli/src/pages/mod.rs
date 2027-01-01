@@ -1,5 +1,6 @@
 //! The main window: the connection status, the tab bar and the page of each tab.
 
+mod about;
 mod bars;
 mod debug;
 mod errors;
@@ -30,10 +31,11 @@ pub enum Page {
     Options,
     Relative,
     Errors,
+    About,
 }
 
 impl Page {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Fuel,
         Self::Bars,
         Self::Telemetry,
@@ -42,6 +44,7 @@ impl Page {
         Self::Options,
         Self::Relative,
         Self::Errors,
+        Self::About,
     ];
 
     /// The tab label. The error count is always in the label, also when it is zero. If the label
@@ -57,6 +60,7 @@ impl Page {
             Self::Options => "Options".into(),
             Self::Relative => "Relative".into(),
             Self::Errors => format!("Errors ({error_count})"),
+            Self::About => "About".into(),
         }
     }
 }
@@ -180,6 +184,7 @@ impl Render for MainView {
                     relative::render(&state, &config.relative, &model).into_any_element()
                 }
                 Page::Errors => errors::render(&state, &model).into_any_element(),
+                Page::About => about::render().into_any_element(),
             };
             (status, error_count, page)
         };
