@@ -23,6 +23,7 @@ fxc_image := "gwihlidal/fxc@sha256:6f566808fa3f51993f1d839931a7560907edd90f84133
 # gwihlidal/fxc image. The modules and the flags are the same as in the release
 # build of gpui_renderer_d3d11/build.rs. If a gpui update adds a module, the
 # cross build stops with "Failed to copy ... from GPUI_SHADERS_DIR".
+# The seccomp profile of Docker 29 on GitHub stops the sockets of the 32-bit Wine.
 # Compile the gpui shaders for a Windows cross build, in target/gpui-shaders/.
 gpui-shaders:
     #!/usr/bin/env bash
@@ -43,7 +44,8 @@ gpui-shaders:
         subpixel_sprite polychrome_sprite; do
         for stage in "vertex vs" "fragment ps"; do
             set -- $stage
-            docker run --rm -e WINEDLLOVERRIDES=d3dcompiler_47=n \
+            docker run --rm --network none --security-opt seccomp=unconfined \
+                -e WINEDLLOVERRIDES=d3dcompiler_47=n \
                 -v "$out":/work -w /work --entrypoint wine {{fxc_image}} \
                 /fxc/fxc.exe /nologo /T "${2}_4_1" /E "${module}_$1" \
                 /Fo "${module}_$2.cso" /O3 shaders.hlsl > /dev/null
