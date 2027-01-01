@@ -79,7 +79,7 @@ These tools are made for the Dallara IR18 on ovals.
 | Tool | Contents |
 |------|----------|
 | Bars page | Grid of all the front and rear anti-roll bar settings, from very loose to heavy push. Save the setting where your car feels neutral, and the grid shows the others relative to it. |
-| Telemetry page | Ride height of each corner over a lap, with the speed and the weight jacker. A table shows how many times each corner went to 0 mm or less on each lap. |
+| Telemetry page | Ride height and tire surface temperature (°C) of each corner over a lap, with the speed and the weight jacker. A table shows the mean tire temperatures of each lap, and how many times each corner went to 0 mm or less. |
 | Weight jacker buttons | One wheel button press moves the weight jacker many steps. Set the buttons on the Options page. |
 
 The weight jacker buttons work only on Windows, and the app sends the keys only

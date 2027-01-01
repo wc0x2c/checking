@@ -31,6 +31,21 @@ pub struct Corners<T> {
     pub right_rear: T,
 }
 
+/// The surface temperature across the tread of one tire, in °C.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TireTemperature {
+    /// The edge that is nearest to the center of the car.
+    pub inner: f32,
+    pub middle: f32,
+    pub outer: f32,
+}
+
+impl TireTemperature {
+    pub fn mean(&self) -> f32 {
+        (self.inner + self.middle + self.outer) / 3.0
+    }
+}
+
 /// The values of one telemetry tick.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Sample {
@@ -48,6 +63,8 @@ pub struct Sample {
     pub rear_bar: Option<f32>,
     /// `None` if this car has no weight jacker.
     pub weight_jacker: Option<f32>,
+    /// `None` if the file does not have all the temperatures.
+    pub tire_temperature_c: Option<Corners<TireTemperature>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -257,6 +274,7 @@ struct RowLayout {
     front_bar: Option<Variable<f32>>,
     rear_bar: Option<Variable<f32>>,
     weight_jacker: Option<Variable<f32>>,
+    tire_temperature: Option<Corners<TireVariables>>,
 }
 
 impl RowLayout {
@@ -288,6 +306,7 @@ impl RowLayout {
             front_bar: Variable::find(&variables, "dcAntiRollFront", row_bytes)?,
             rear_bar: Variable::find(&variables, "dcAntiRollRear", row_bytes)?,
             weight_jacker: Variable::find(&variables, "dcWeightJackerRight", row_bytes)?,
+            tire_temperature: TireVariables::find_all(&variables, row_bytes)?,
         })
     }
 
@@ -320,6 +339,74 @@ impl RowLayout {
             front_bar: adjustment(&self.front_bar)?,
             rear_bar: adjustment(&self.rear_bar)?,
             weight_jacker: adjustment(&self.weight_jacker)?,
+            tire_temperature_c: self
+                .tire_temperature
+                .as_ref()
+                .map(|tires| {
+                    anyhow::Ok(Corners {
+                        left_front: tires.left_front.read(row)?,
+                        right_front: tires.right_front.read(row)?,
+                        left_rear: tires.left_rear.read(row)?,
+                        right_rear: tires.right_rear.read(row)?,
+                    })
+                })
+                .transpose()?,
+        })
+    }
+}
+
+/// The variables of [`TireTemperature`].
+struct TireVariables {
+    inner: Variable<f32>,
+    middle: Variable<f32>,
+    outer: Variable<f32>,
+}
+
+impl TireVariables {
+    /// Returns `None` if the file does not have all the temperatures.
+    ///
+    /// iRacing names the edges of a tire left and right, as the driver sees them. It also records the
+    /// carcass temperature, but that changes only in the pits.
+    fn find_all(variables: &[VariableHeader], row_bytes: usize) -> Result<Option<Corners<Self>>> {
+        let left_front = Self::find(variables, ["LFtempR", "LFtempM", "LFtempL"], row_bytes)?;
+        let right_front = Self::find(variables, ["RFtempL", "RFtempM", "RFtempR"], row_bytes)?;
+        let left_rear = Self::find(variables, ["LRtempR", "LRtempM", "LRtempL"], row_bytes)?;
+        let right_rear = Self::find(variables, ["RRtempL", "RRtempM", "RRtempR"], row_bytes)?;
+        Ok(match (left_front, right_front, left_rear, right_rear) {
+            (Some(left_front), Some(right_front), Some(left_rear), Some(right_rear)) => {
+                Some(Corners {
+                    left_front,
+                    right_front,
+                    left_rear,
+                    right_rear,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// Finds the inner, middle and outer variables. Returns `None` if one is missing.
+    fn find(
+        variables: &[VariableHeader],
+        names: [&str; 3],
+        row_bytes: usize,
+    ) -> Result<Option<Self>> {
+        let [inner, middle, outer] = names.map(|name| Variable::find(variables, name, row_bytes));
+        Ok(match (inner?, middle?, outer?) {
+            (Some(inner), Some(middle), Some(outer)) => Some(Self {
+                inner,
+                middle,
+                outer,
+            }),
+            _ => None,
+        })
+    }
+
+    fn read(&self, row: &[u8]) -> Result<TireTemperature> {
+        Ok(TireTemperature {
+            inner: self.inner.read(row)?,
+            middle: self.middle.read(row)?,
+            outer: self.outer.read(row)?,
         })
     }
 }
@@ -435,7 +522,7 @@ mod tests {
         WeekendOptions:\n  IsFixedSetup: 1\n\nDriverInfo:\n UserName: \"bad\" name: [\n";
 
     /// The first variable is one that `Recording` does not use.
-    const VARIABLES: [(&str, i32); 14] = [
+    const VARIABLES: [(&str, i32); 26] = [
         ("SessionTick", 2),
         ("SessionTime", 5),
         ("Lap", 2),
@@ -450,7 +537,28 @@ mod tests {
         ("dcAntiRollFront", 4),
         ("dcAntiRollRear", 4),
         ("dcWeightJackerRight", 4),
+        ("LFtempL", 4),
+        ("LFtempM", 4),
+        ("LFtempR", 4),
+        ("RFtempL", 4),
+        ("RFtempM", 4),
+        ("RFtempR", 4),
+        ("LRtempL", 4),
+        ("LRtempM", 4),
+        ("LRtempR", 4),
+        ("RRtempL", 4),
+        ("RRtempM", 4),
+        ("RRtempR", 4),
     ];
+    const ROW_BYTES: usize = 102;
+
+    fn tire(inner: f32, middle: f32, outer: f32) -> TireTemperature {
+        TireTemperature {
+            inner,
+            middle,
+            outer,
+        }
+    }
 
     fn samples() -> Vec<Sample> {
         let first = Sample {
@@ -469,6 +577,12 @@ mod tests {
             front_bar: Some(2.0),
             rear_bar: Some(5.0),
             weight_jacker: Some(-3.0),
+            tire_temperature_c: Some(Corners {
+                left_front: tire(73.0, 72.0, 71.0),
+                right_front: tire(81.0, 82.0, 83.0),
+                left_rear: tire(93.0, 92.0, 91.0),
+                right_rear: tire(101.0, 102.0, 103.0),
+            }),
         };
         let second = Sample {
             lap: 4,
@@ -481,7 +595,20 @@ mod tests {
 
     fn encode(sample: &Sample, variable: &str) -> Vec<u8> {
         let height = &sample.ride_height_mm;
+        let tires = sample.tire_temperature_c.unwrap_or_default();
         match variable {
+            "LFtempL" => tires.left_front.outer.to_le_bytes().to_vec(),
+            "LFtempM" => tires.left_front.middle.to_le_bytes().to_vec(),
+            "LFtempR" => tires.left_front.inner.to_le_bytes().to_vec(),
+            "RFtempL" => tires.right_front.inner.to_le_bytes().to_vec(),
+            "RFtempM" => tires.right_front.middle.to_le_bytes().to_vec(),
+            "RFtempR" => tires.right_front.outer.to_le_bytes().to_vec(),
+            "LRtempL" => tires.left_rear.outer.to_le_bytes().to_vec(),
+            "LRtempM" => tires.left_rear.middle.to_le_bytes().to_vec(),
+            "LRtempR" => tires.left_rear.inner.to_le_bytes().to_vec(),
+            "RRtempL" => tires.right_rear.inner.to_le_bytes().to_vec(),
+            "RRtempM" => tires.right_rear.middle.to_le_bytes().to_vec(),
+            "RRtempR" => tires.right_rear.outer.to_le_bytes().to_vec(),
             "SessionTime" => sample.session_time_s.to_le_bytes().to_vec(),
             "Lap" => sample.lap.to_le_bytes().to_vec(),
             "LapDistPct" => sample.lap_fraction.to_le_bytes().to_vec(),
@@ -571,14 +698,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_adjustments_have_no_value() {
-        let missing = ["dcAntiRollFront", "dcAntiRollRear", "dcWeightJackerRight"];
+    fn missing_optional_values_are_none() {
+        let missing = [
+            "dcAntiRollFront",
+            "dcAntiRollRear",
+            "dcWeightJackerRight",
+            "RRtempM",
+        ];
         let expected = samples()
             .into_iter()
             .map(|sample| Sample {
                 front_bar: None,
                 rear_bar: None,
                 weight_jacker: None,
+                tire_temperature_c: None,
                 ..sample
             })
             .collect::<Vec<_>>();
@@ -636,7 +769,7 @@ mod tests {
     #[test]
     fn bad_header_values_are_an_error() {
         let good = file_without(&[], b"");
-        let rows_at = good.len() - 2 * 54;
+        let rows_at = good.len() - 2 * ROW_BYTES;
         let cases = [
             (
                 0,
@@ -688,7 +821,7 @@ mod tests {
                 VARIABLES_AT + VARIABLE_BYTES + 4,
                 -1,
                 "The file is corrupt: the variable SessionTime is at byte 4294967295 of a row of \
-                 54 bytes"
+                 102 bytes"
                     .to_owned(),
             ),
             // The byte 24 of a row is `IsOnTrack`.
@@ -705,7 +838,7 @@ mod tests {
     fn an_infinite_height_is_not_a_number() {
         let mut file = file_without(&[], b"");
         // The byte 26 of a row is `LFrideHeight`.
-        let height_at = file.len() - 2 * 54 + 26;
+        let height_at = file.len() - 2 * ROW_BYTES + 26;
         file[height_at..height_at + 4].copy_from_slice(&f32::NEG_INFINITY.to_le_bytes());
         let height = read(&file).unwrap().samples[0].ride_height_mm;
         assert!(height.left_front.is_nan());
@@ -732,8 +865,11 @@ mod tests {
     fn too_many_rows_are_an_error() {
         let mut header = file_without(&[], b"");
         put(&mut header, ROWS_OFFSET_AT, 144);
-        let error = Recording::parse(&mut Cursor::new(header), 144 + 54 * (MAX_ROWS + 1))
-            .expect_err("the limit is less than the number of rows");
+        let error = Recording::parse(
+            &mut Cursor::new(header),
+            144 + ROW_BYTES as u64 * (MAX_ROWS + 1),
+        )
+        .expect_err("the limit is less than the number of rows");
         assert_eq!(
             error.to_string(),
             "The file has 6000001 rows, and the limit is 6000000"

@@ -1,5 +1,5 @@
-//! A chart of one lap: the ride height of each corner, the dips, the speed and the weight jacker, on
-//! the same x axis.
+//! A chart of one lap: the ride height of each corner, the dips, the tire temperatures, the speed and
+//! the weight jacker, on the same x axis.
 //!
 //! `LapChart` finds a point by its exact x value and puts one mark on each lap. A lap trace has
 //! thousands of points at uneven x values, so it has its own chart.
@@ -7,7 +7,7 @@
 use std::ops::Range as IndexRange;
 use std::sync::Arc;
 
-use checking_iracingio::ibt::{Corners, Sample};
+use checking_iracingio::ibt::{Corners, Sample, TireTemperature};
 use checking_iracingio::ride_height::DIP_HEIGHT_MM;
 use gpui::{
     AnyElement, App, Bounds, Div, ElementId, IntoElement, ParentElement, Pixels, Point, Size,
@@ -67,17 +67,33 @@ const KMH_PER_MPS: f32 = 3.6;
 /// The weight jacker range of the Dallara IR18. The axis always shows it, so that the user can compare
 /// laps.
 const WEIGHT_JACKER_LIMITS: [f64; 2] = [-20.0, 20.0];
+/// The axis of a recording without tire temperatures.
+const EMPTY_TIRE_RANGE: Range = Range {
+    min: 0.0,
+    max: 100.0,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct TracePoint {
     /// The position on the lap in %.
     x: f64,
     height_mm: [f64; 4],
+    /// `None` if the recording has no tire temperatures.
+    tires: Option<[TireTemperature; 4]>,
     speed_kmh: f64,
     front_bar: Option<f64>,
     rear_bar: Option<f64>,
     /// `None` if the car has no weight jacker.
     weight_jacker: Option<f64>,
+}
+
+impl TracePoint {
+    /// The mean of the temperatures across the tire, in °C.
+    fn tire_temperature(&self, corner: usize) -> Option<f64> {
+        self.tires
+            .map(|tires| f64::from(tires[corner].mean()))
+            .filter(|temperature| temperature.is_finite())
+    }
 }
 
 /// The samples of one lap, prepared for the chart.
@@ -87,6 +103,7 @@ pub struct LapTrace {
     /// The points of each dip, for each corner.
     dips: [Vec<IndexRange<usize>>; 4],
     height_range: Range,
+    tire_range: Range,
     speed_range: Range,
     weight_jacker_range: Range,
 }
@@ -100,6 +117,7 @@ impl LapTrace {
             .map(|(index, sample)| TracePoint {
                 x: lap_percent(sample.lap_fraction, index, samples.len()),
                 height_mm: by_corner(sample.ride_height_mm).map(f64::from),
+                tires: sample.tire_temperature_c.map(by_corner),
                 speed_kmh: f64::from(sample.speed_mps * KMH_PER_MPS),
                 front_bar: sample.front_bar.map(f64::from),
                 rear_bar: sample.rear_bar.map(f64::from),
@@ -109,6 +127,10 @@ impl LapTrace {
         // The 0 mm line is always on the chart, also when the car stays far above it.
         let heights = points.iter().flat_map(|p| p.height_mm).chain([0.0]);
         let height_range = axis_range(heights, 0.05)?;
+        let tire_temperatures = points
+            .iter()
+            .flat_map(|p| (0..CORNERS.len()).filter_map(|corner| p.tire_temperature(corner)));
+        let tire_range = axis_range(tire_temperatures, 0.1).unwrap_or(EMPTY_TIRE_RANGE);
         let speed_range = axis_range(points.iter().map(|p| p.speed_kmh), 0.1)?;
         let weight_jacker = points.iter().filter_map(|p| p.weight_jacker);
         let weight_jacker_range = axis_range(weight_jacker.chain(WEIGHT_JACKER_LIMITS), 0.1)?;
@@ -123,9 +145,18 @@ impl LapTrace {
             points,
             dips,
             height_range,
+            tire_range,
             speed_range,
             weight_jacker_range,
         })
+    }
+
+    fn tire_label(&self) -> &'static str {
+        if self.points.iter().any(|point| point.tires.is_some()) {
+            "Tire surface (°C)"
+        } else {
+            "This recording has no tire temperatures"
+        }
     }
 
     fn weight_jacker_label(&self) -> &'static str {
@@ -193,9 +224,12 @@ const MARGIN_RIGHT: f32 = 12.0;
 const MARGIN_TOP: f32 = 14.0;
 const MARGIN_BOTTOM: f32 = 28.0;
 const PANEL_GAP: f32 = 12.0;
+/// The gap between the dips and the tires.
+const LABEL_GAP: f32 = 16.0;
 /// Height of the row that shows the dips of one corner.
 const LANE_HEIGHT: f32 = 13.0;
 const LANES_HEIGHT: f32 = LANE_HEIGHT * CORNERS.len() as f32;
+const TIRE_HEIGHT: f32 = 80.0;
 const SPEED_HEIGHT: f32 = 60.0;
 const WEIGHT_JACKER_HEIGHT: f32 = 50.0;
 /// A dip of 2 samples is narrower than one pixel, so each mark has a minimum width.
@@ -263,6 +297,12 @@ impl LapTraceChart {
             paint_line(index, &layout.height, corner.color, |point, corner| {
                 Some(point.height_mm[corner])
             });
+            paint_line(
+                index,
+                &layout.tires,
+                corner.color,
+                TracePoint::tire_temperature,
+            );
         }
         paint_line(0, &layout.speed, LIGHT_GRAY, |point, _| {
             Some(point.speed_kmh)
@@ -330,6 +370,7 @@ impl Plot for LapTraceChart {
         let origin = bounds.origin;
         let height_area = layout.height.area + origin;
         layout.height.paint_axes(origin, 6, false, window, cx);
+        layout.tires.paint_axes(origin, 4, false, window, cx);
         layout.speed.paint_axes(origin, 4, false, window, cx);
         layout.weight_jacker.paint_axes(origin, 3, true, window, cx);
 
@@ -360,6 +401,7 @@ impl Plot for LapTraceChart {
         self.paint_dips(&layout, origin, &mut painter);
         for (panel, label) in [
             (&layout.height, "mm"),
+            (&layout.tires, self.trace.tire_label()),
             (&layout.speed, "km/h"),
             (&layout.weight_jacker, self.trace.weight_jacker_label()),
         ] {
@@ -397,6 +439,11 @@ impl Plot for LapTraceChart {
             .iter()
             .filter_map(|&height| layout.height.position(hovered.x, height))
             .collect();
+        dots.extend((0..CORNERS.len()).filter_map(|corner| {
+            layout
+                .tires
+                .position(hovered.x, hovered.tire_temperature(corner)?)
+        }));
         dots.extend(layout.speed.position(hovered.x, hovered.speed_kmh));
         dots.extend(
             hovered
@@ -428,6 +475,13 @@ impl Plot for LapTraceChart {
             .zip(hovered.height_mm)
             .filter(|(_, height)| !height.is_nan())
             .map(|(corner, _)| corner.color)
+            .chain(
+                CORNERS
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| hovered.tire_temperature(*index).is_some())
+                    .map(|(_, corner)| corner.color),
+            )
             .chain([LIGHT_GRAY; 2]);
         let tooltip = Tooltip::new(cursor, bounds.size)
             .gap(px(TOOLTIP_GAP))
@@ -447,6 +501,16 @@ impl Plot for LapTraceChart {
             .zip(hovered.height_mm)
             .fold(tooltip, |tooltip, (corner, height)| {
                 tooltip.row(corner.color, corner.name, height_text(height))
+            });
+        let tooltip = CORNERS
+            .iter()
+            .zip(hovered.tires.iter().flatten())
+            .fold(tooltip, |tooltip, (corner, tire)| {
+                tooltip.row(
+                    corner.color,
+                    format!("{} in/mid/out", corner.name),
+                    tire_text(tire),
+                )
             })
             .row(
                 LIGHT_GRAY,
@@ -469,6 +533,10 @@ impl Plot for LapTraceChart {
             );
         Some(tooltip.into_any_element())
     }
+}
+
+fn tire_text(tire: &TireTemperature) -> String {
+    format!("{:.0}/{:.0}/{:.0} °C", tire.inner, tire.middle, tire.outer)
 }
 
 /// The value of a bar or of the weight jacker, or a dash if the car does not have it.
@@ -582,6 +650,7 @@ struct Layout {
     height: Panel,
     /// One row for each corner that shows where it dips.
     lanes: Bounds<Pixels>,
+    tires: Panel,
     speed: Panel,
     weight_jacker: Panel,
 }
@@ -592,9 +661,11 @@ impl Layout {
         let width = f32::from(chart_size.width) - MARGIN_LEFT - MARGIN_RIGHT;
         let fixed_height = MARGIN_TOP
             + LANES_HEIGHT
+            + TIRE_HEIGHT
             + SPEED_HEIGHT
             + WEIGHT_JACKER_HEIGHT
             + 3.0 * PANEL_GAP
+            + LABEL_GAP
             + MARGIN_BOTTOM;
         let height = f32::from(chart_size.height) - fixed_height;
         if width <= 0.0 || height <= 0.0 {
@@ -603,11 +674,13 @@ impl Layout {
         let area =
             |top: f32, height: f32| Bounds::new(pt(MARGIN_LEFT, top), size(px(width), px(height)));
         let lanes_top = MARGIN_TOP + height + PANEL_GAP;
-        let speed_top = lanes_top + LANES_HEIGHT + PANEL_GAP;
+        let tires_top = lanes_top + LANES_HEIGHT + LABEL_GAP;
+        let speed_top = tires_top + TIRE_HEIGHT + PANEL_GAP;
         let weight_jacker_top = speed_top + SPEED_HEIGHT + PANEL_GAP;
         Some(Self {
             height: Panel::new(area(MARGIN_TOP, height), trace.height_range),
             lanes: area(lanes_top, LANES_HEIGHT),
+            tires: Panel::new(area(tires_top, TIRE_HEIGHT), trace.tire_range),
             speed: Panel::new(area(speed_top, SPEED_HEIGHT), trace.speed_range),
             weight_jacker: Panel::new(
                 area(weight_jacker_top, WEIGHT_JACKER_HEIGHT),
@@ -642,6 +715,12 @@ impl Layout {
 mod tests {
     use super::*;
 
+    const TIRE: TireTemperature = TireTemperature {
+        inner: 90.0,
+        middle: 84.0,
+        outer: 78.0,
+    };
+
     fn sample(lap_fraction: f32, left_front_mm: f32) -> Sample {
         Sample {
             lap_fraction,
@@ -655,6 +734,12 @@ mod tests {
                 left_rear: 20.0,
                 right_rear: 30.0,
             },
+            tire_temperature_c: Some(Corners {
+                left_front: TIRE,
+                right_front: TIRE,
+                left_rear: TIRE,
+                right_rear: TIRE,
+            }),
             ..Sample::default()
         }
     }
@@ -662,7 +747,7 @@ mod tests {
     /// The area for the values is 100 px wide.
     const CHART_SIZE: Size<Pixels> = Size {
         width: px(MARGIN_LEFT + 100.0 + MARGIN_RIGHT),
-        height: px(400.0),
+        height: px(500.0),
     };
 
     #[test]
@@ -701,6 +786,7 @@ mod tests {
             TracePoint {
                 x: 50.0,
                 height_mm: [-1.0, 10.0, 20.0, 30.0],
+                tires: Some([TIRE; 4]),
                 speed_kmh: 360.0,
                 front_bar: Some(6.0),
                 rear_bar: Some(4.0),
@@ -733,6 +819,27 @@ mod tests {
         assert_eq!(label(with), "Weight jacker");
         assert_eq!(label(without), "This car has no weight jacker");
         assert_eq!([Some(-3.0), None].map(adjustment_text), ["-3", "-"]);
+    }
+
+    #[test]
+    fn tire_temperatures_are_the_mean_across_the_tire() {
+        let hot = sample(0.5, 5.0);
+        let trace = LapTrace::new(&[hot]).expect("the lap has samples");
+        assert_eq!(trace.points[0].tire_temperature(3), Some(84.0));
+        assert_eq!(trace.tire_label(), "Tire surface (°C)");
+        assert_eq!(tire_text(&TIRE), "90/84/78 °C");
+
+        let without = Sample {
+            tire_temperature_c: None,
+            ..hot
+        };
+        let trace = LapTrace::new(&[without]).expect("the lap has samples");
+        assert_eq!(trace.points[0].tire_temperature(3), None);
+        assert_eq!(trace.tire_range, EMPTY_TIRE_RANGE);
+        assert_eq!(
+            trace.tire_label(),
+            "This recording has no tire temperatures"
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The Telemetry page: the ride height on each lap of an iRacing recording, and its dips. A dip is a
-//! ride height of 0 mm or less.
+//! The Telemetry page: the ride height and the tire temperatures on each lap of an iRacing recording,
+//! and the dips. A dip is a ride height of 0 mm or less.
 //!
 //! A recording has up to 200 MB. The page reads it on the background executor and prepares the chart
 //! one time for each selected lap. A frame then draws only the prepared values.
@@ -31,8 +31,8 @@ const FILE_SELECT_WIDTH: f32 = 520.0;
 const ROW_HEIGHT: f32 = 24.0;
 /// The page fills the window. If the window is too low for this height, the page scrolls.
 /// At this height, the table shows approximately 10 laps.
-const MIN_PAGE_HEIGHT: f32 = 860.0;
-const CHART_CARD_HEIGHT: f32 = 460.0;
+const MIN_PAGE_HEIGHT: f32 = 956.0;
+const CHART_CARD_HEIGHT: f32 = 556.0;
 
 const CHART_BACKGROUND_COLOR: Color = Color::rgb(25, 25, 30);
 const CHART_STROKE_COLOR: Color = Color::rgb(60, 60, 70);
@@ -40,11 +40,12 @@ const SELECTED_ROW_COLOR: Color = Color::rgb(35, 65, 105);
 const HOVERED_ROW_COLOR: Color = Color::rgb(45, 50, 60);
 
 const LAP_WIDTH: f32 = 50.0;
-const TIME_WIDTH: f32 = 90.0;
-const DIPS_WIDTH: f32 = 48.0;
-const LOWEST_WIDTH: f32 = 60.0;
-const BAR_WIDTH: f32 = 80.0;
-const WEIGHT_JACKER_WIDTH: f32 = 120.0;
+const TIME_WIDTH: f32 = 80.0;
+const DIPS_WIDTH: f32 = 40.0;
+const LOWEST_WIDTH: f32 = 52.0;
+const TIRE_WIDTH: f32 = 44.0;
+const BAR_WIDTH: f32 = 64.0;
+const WEIGHT_JACKER_WIDTH: f32 = 104.0;
 
 /// Why the page cannot list recordings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,6 +166,16 @@ fn range_text(values: impl Iterator<Item = f32>) -> String {
     }
 }
 
+/// The mean as a whole number. Values that are not finite do not count.
+fn mean_text(values: impl Iterator<Item = f32>) -> String {
+    let (sum, count) = values
+        .filter(|value| value.is_finite())
+        .fold((0.0, 0), |(sum, count), value| {
+            (sum + f64::from(value), count + 1)
+        });
+    ui::dash_or(count > 0, || format!("{:.0}", sum / f64::from(count)))
+}
+
 fn lap_time_text(seconds: f64) -> String {
     let hundredths = (seconds * 100.0).round() as i64;
     let minutes = hundredths / 6000;
@@ -215,6 +226,8 @@ struct LapRow {
     front_bar: String,
     rear_bar: String,
     weight_jacker: String,
+    /// The mean surface temperature of each tire, in °C.
+    tires: [String; 4],
 }
 
 impl LapRow {
@@ -224,6 +237,11 @@ impl LapRow {
             front_bar: range_text(samples.iter().filter_map(|s| s.front_bar)),
             rear_bar: range_text(samples.iter().filter_map(|s| s.rear_bar)),
             weight_jacker: range_text(samples.iter().filter_map(|s| s.weight_jacker)),
+            tires: std::array::from_fn(|corner| {
+                mean_text(samples.iter().filter_map(|sample| {
+                    Some(by_corner(sample.tire_temperature_c?)[corner].mean())
+                }))
+            }),
         }
     }
 }
@@ -684,7 +702,8 @@ fn render_table_header() -> Div {
                 .flex()
                 .child(group(LAP_WIDTH + TIME_WIDTH, ""))
                 .child(group(corners * DIPS_WIDTH, "Dips"))
-                .child(group(corners * LOWEST_WIDTH, "Lowest (mm)")),
+                .child(group(corners * LOWEST_WIDTH, "Lowest (mm)"))
+                .child(group(corners * TIRE_WIDTH, "Tire mean (°C)")),
         )
         .child(
             div()
@@ -693,6 +712,7 @@ fn render_table_header() -> Div {
                 .child(label(TIME_WIDTH, "Time"))
                 .children(corner_labels(DIPS_WIDTH))
                 .children(corner_labels(LOWEST_WIDTH))
+                .children(corner_labels(TIRE_WIDTH))
                 .child(label(BAR_WIDTH, "FARB"))
                 .child(label(BAR_WIDTH, "RARB"))
                 .child(label(WEIGHT_JACKER_WIDTH, "Weight jacker")),
@@ -727,6 +747,7 @@ fn render_lap_row(
         .child(value(TIME_WIDTH, lap_time_text(lap.ride_height.lap_time_s)))
         .children(dips)
         .children(lowest)
+        .children(lap.tires.clone().map(|tire| value(TIRE_WIDTH, tire)))
         .child(value(BAR_WIDTH, lap.front_bar.clone()))
         .child(value(BAR_WIDTH, lap.rear_bar.clone()))
         .child(value(WEIGHT_JACKER_WIDTH, lap.weight_jacker.clone()))
@@ -839,6 +860,12 @@ mod tests {
         assert_eq!(range_text([0.0, 10.0, -20.0].into_iter()), "-20 to 10");
         assert_eq!(range_text([4.9, 5.1].into_iter()), "5");
         assert_eq!(range_text([].into_iter()), "-");
+    }
+
+    #[test]
+    fn mean_text_ignores_values_that_are_not_finite() {
+        assert_eq!(mean_text([80.0, f32::NAN, 91.0].into_iter()), "86");
+        assert_eq!(mean_text([f32::NAN].into_iter()), "-");
     }
 
     #[test]

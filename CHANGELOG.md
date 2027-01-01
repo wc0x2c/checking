@@ -17,7 +17,7 @@ First public release.
   fuel rate after the stop, and the lap to wait for if that saves a stop.
 - Overlays for the fuel, the relative, the pedal inputs and the cars alongside.
 - Bars page with the balance of each anti-roll bar setting of the Dallara IR18.
-- Telemetry page with the ride heights from `.ibt` recordings.
+- Telemetry page with the ride heights and the tire temperatures from `.ibt` recordings.
 - Weight jacker buttons that move the weight jacker many steps.
 - Helmet icon for the Windows program.
 - Telemetry over TCP, so that the app can run on a second computer.
