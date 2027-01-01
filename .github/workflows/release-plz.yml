@@ -13,7 +13,7 @@ jobs:
     name: release-plz release
     # A fork must not try to publish.
     if: github.repository == 'wc0x2c/checking'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       # Necessary for crates.io trusted publishing.
@@ -32,7 +32,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144
+        uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
         with:
           command: release
         env:
@@ -52,7 +52,7 @@ jobs:
   release-plz-pr:
     name: release-plz pr
     if: github.repository == 'wc0x2c/checking'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       pull-requests: write
@@ -67,7 +67,7 @@ jobs:
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup show
       - name: Run release-plz
-        uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144
+        uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150
         with:
           command: release-pr
         env:
@@ -78,7 +78,7 @@ jobs:
     name: attach assets
     needs: release-plz-release
     if: needs.release-plz-release.outputs.tag != ''
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     env:
@@ -94,7 +94,7 @@ jobs:
       - name: Install the toolchain of rust-toolchain.toml
         run: rustup show
 
-      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2
+      - uses: taiki-e/install-action@81b89d44df846439960c6ad4e5581e1a72ab5ba7 # v2.91.16
         with:
           tool: just,cross
 
