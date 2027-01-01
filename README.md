@@ -15,17 +15,20 @@ anti-roll bar chart, ride height graphs and weight jacker buttons.
 Run it on the Windows computer that runs iRacing.
 
 ## Installation
-Download the Windows zip from [github releases](https://github.com/wc0x2c/checking/releases),
-extract it and run `checking.exe`. The binary is not signed, so Windows can show
-a warning at the first start.
+Most people should use the ready-made program:
 
-Or build from the published source in crates.io.
+1. Download the Windows zip from the
+   [latest GitHub release](https://github.com/wc0x2c/checking/releases/latest).
+2. Extract it and run `checking.exe`. The program is not signed, so Windows can
+   show a warning at the first start.
+
+### Build from source
+Build it yourself only if you want to change the code or to use Linux. The build
+needs Rust 1.101 or later. On Windows, it also needs the Windows SDK, because
+`fxc.exe` compiles the shaders.
 ```
 $ cargo install checking-cli --locked
 ```
-
-The build needs Rust 1.101 or later. On Windows, it also needs the Windows SDK,
-because `fxc.exe` compiles the shaders.
 
 On Linux, the app shows telemetry from a Windows computer. The Sender page tells
 how to connect the two. To install the libraries that the build needs on Ubuntu:
