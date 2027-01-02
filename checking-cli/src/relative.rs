@@ -67,6 +67,12 @@ pub fn relative_gap(player: &DriverInfo, driver: &DriverInfo) -> RelativeGap {
     } else {
         track_time_delta
     };
+    // A damaged frame can have values that are too large to multiply.
+    let time_delta = if time_delta.is_finite() {
+        time_delta
+    } else {
+        0.0
+    };
 
     RelativeGap {
         track_delta,
@@ -230,6 +236,14 @@ mod tests {
 
     // For two cars in the same class at a constant speed, the time gap
     // agrees with the track gap, on each side of the line.
+    #[test]
+    fn a_damaged_frame_has_a_finite_time_gap() {
+        let mut player = car(0, 3, 0.4, CLASS_LAP_TIME_S);
+        player.est_time = f32::MAX;
+
+        assert_eq!(relative_gap(&player, &player).time_delta, 0.0);
+    }
+
     #[test]
     fn time_gap_agrees_with_track_gap() {
         check!()
