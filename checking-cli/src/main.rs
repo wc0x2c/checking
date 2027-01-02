@@ -25,6 +25,8 @@ mod scenario;
 #[cfg(all(test, feature = "screenshots"))]
 mod screenshots;
 mod strategy;
+#[cfg(test)]
+mod testing;
 mod ui;
 // Only Windows has the joystick and keyboard backend that starts the worker. The other targets
 // show and save the settings only.

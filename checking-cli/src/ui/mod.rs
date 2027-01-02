@@ -230,8 +230,10 @@ pub fn dash_or(available: bool, value: impl FnOnce() -> String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
+
     use super::*;
-    use proptest::prelude::*;
+    use crate::testing::floats;
 
     #[test]
     fn rgb_is_opaque() {
@@ -270,17 +272,25 @@ mod tests {
         assert_eq!(dash_or(true, || "1.0".into()), "1.0");
     }
 
-    proptest! {
-        #[test]
-        fn fraction_of_stays_in_range(value in -1e6f32..1e6, total in -1e6f32..1e6) {
-            let f = fraction_of(value, total);
-            prop_assert!((0.0..=1.0).contains(&f));
-        }
+    #[test]
+    fn fraction_of_stays_in_range() {
+        check!()
+            .with_generator((floats(-1e6f32, 1e6), floats(-1e6f32, 1e6)))
+            .cloned()
+            .for_each(|(value, total)| {
+                let f = fraction_of(value, total);
+                assert!((0.0..=1.0).contains(&f));
+            });
+    }
 
-        #[test]
-        fn faded_never_increases_alpha(level in 0u8..=255, factor in -2.0f32..2.0) {
-            let color = Color::gray(level).faded(0.5);
-            prop_assert!(color.faded(factor).alpha() <= color.alpha());
-        }
+    #[test]
+    fn faded_never_increases_alpha() {
+        check!()
+            .with_generator((0u8..=255, floats(-2.0f32, 2.0)))
+            .cloned()
+            .for_each(|(level, factor)| {
+                let color = Color::gray(level).faded(0.5);
+                assert!(color.faded(factor).alpha() <= color.alpha());
+            });
     }
 }

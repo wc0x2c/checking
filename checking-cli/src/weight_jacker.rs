@@ -356,9 +356,11 @@ mod windows_input {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use proptest::prelude::*;
     use std::cell::RefCell;
+
+    use bolero::{check, generator::*};
+
+    use super::*;
 
     const UP_MASK: u32 = 1 << 7; // Button 8.
     const DOWN_MASK: u32 = 1 << 2; // Button 3.
@@ -720,47 +722,59 @@ mod tests {
         assert_eq!(config, enabled());
     }
 
-    proptest! {
-        /// For each list of button masks, each direction gets `presses` key presses for each change
-        /// of its button from released to pressed, also when the presses come faster than the keys
-        /// are sent. Two key presses are never closer than the delay.
-        #[test]
-        fn all_key_presses_are_sent_at_the_delay(
-            masks in proptest::collection::vec(any::<u32>(), 0..64),
-            presses in 0u32..8,
-            delay_ms in 0u32..100,
-        ) {
-            let config = WeightJackerConfig { presses, delay_ms, ..enabled() };
-            let reads: Vec<_> = masks.iter().copied().map(Some).collect();
-            // Each key press waits at most delay_ms / 10 + 1 polls.
-            let max_taps = 2 * masks.len() * presses as usize;
-            let polls = masks.len() + max_taps * (delay_ms as usize / 10 + 1) + 1;
-            let (events, _) = run(&config, reads, polls);
+    /// For each list of button masks, each direction gets `presses` key presses for each change
+    /// of its button from released to pressed, also when the presses come faster than the keys
+    /// are sent. Two key presses are never closer than the delay.
+    #[test]
+    fn all_key_presses_are_sent_at_the_delay() {
+        check!()
+            .with_generator((
+                produce::<Vec<u32>>().with().len(0usize..64),
+                0u32..8,
+                0u32..100,
+            ))
+            .cloned()
+            .for_each(|(masks, presses, delay_ms)| {
+                let config = WeightJackerConfig {
+                    presses,
+                    delay_ms,
+                    ..enabled()
+                };
+                let reads: Vec<_> = masks.iter().copied().map(Some).collect();
+                // Each key press waits at most delay_ms / 10 + 1 polls.
+                let max_taps = 2 * masks.len() * presses as usize;
+                let polls = masks.len() + max_taps * (delay_ms as usize / 10 + 1) + 1;
+                let (events, _) = run(&config, reads, polls);
 
-            let new_presses = |mask: u32| {
-                let mut previous = false;
-                masks
-                    .iter()
-                    .filter(|m| {
-                        let now = *m & mask != 0;
-                        let rising = now && !previous;
-                        previous = now;
-                        rising
-                    })
-                    .count() as u32
-            };
-            let sent = taps(&events);
-            let ups = sent.iter().filter(|d| **d == Direction::Up).count() as u32;
-            let downs = sent.iter().filter(|d| **d == Direction::Down).count() as u32;
+                let new_presses = |mask: u32| {
+                    let mut previous = false;
+                    masks
+                        .iter()
+                        .filter(|m| {
+                            let now = *m & mask != 0;
+                            let rising = now && !previous;
+                            previous = now;
+                            rising
+                        })
+                        .count() as u32
+                };
+                let sent = taps(&events);
+                let ups = sent.iter().filter(|d| **d == Direction::Up).count() as u32;
+                let downs = sent.iter().filter(|d| **d == Direction::Down).count() as u32;
 
-            prop_assert_eq!(ups, new_presses(UP_MASK) * presses);
-            prop_assert_eq!(downs, new_presses(DOWN_MASK) * presses);
+                assert_eq!(ups, new_presses(UP_MASK) * presses);
+                assert_eq!(downs, new_presses(DOWN_MASK) * presses);
 
-            let delay = Duration::from_millis(u64::from(delay_ms));
-            let times: Vec<Duration> = tap_times(&events).into_iter().map(|(t, _)| t).collect();
-            for pair in times.windows(2) {
-                prop_assert!(pair[1] - pair[0] >= delay, "{:?} then {:?}", pair[0], pair[1]);
-            }
-        }
+                let delay = Duration::from_millis(u64::from(delay_ms));
+                let times: Vec<Duration> = tap_times(&events).into_iter().map(|(t, _)| t).collect();
+                for pair in times.windows(2) {
+                    assert!(
+                        pair[1] - pair[0] >= delay,
+                        "{:?} then {:?}",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            });
     }
 }

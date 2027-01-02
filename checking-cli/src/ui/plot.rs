@@ -499,8 +499,10 @@ pub fn empty_chart(height: f32, message: &str) -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    use bolero::{check, generator::*};
+
     use super::*;
-    use proptest::prelude::*;
+    use crate::testing::floats;
 
     #[test]
     fn axis_range_of_no_values_is_none() {
@@ -657,30 +659,51 @@ mod tests {
         assert_eq!(layout.nearest_lap(&[], px(60.0)), None);
     }
 
-    proptest! {
-        #[test]
-        fn axis_range_contains_all_values(values in prop::collection::vec(-1e4f64..1e4, 1..50)) {
-            let r = axis_range(values.iter().copied(), Y_PADDING).unwrap();
-            prop_assert!(r.max > r.min);
-            for v in values {
-                prop_assert!(r.min <= v && v <= r.max);
-            }
-        }
+    #[test]
+    fn axis_range_contains_all_values() {
+        check!()
+            .with_generator(
+                produce::<Vec<f64>>()
+                    .with()
+                    .len(1usize..50)
+                    .values(floats(-1e4f64, 1e4)),
+            )
+            .cloned()
+            .for_each(|values| {
+                let r = axis_range(values.iter().copied(), Y_PADDING).unwrap();
+                assert!(r.max > r.min);
+                for v in values {
+                    assert!(r.min <= v && v <= r.max);
+                }
+            });
+    }
 
-        #[test]
-        fn nice_step_gives_a_sane_tick_count(span in 0.001f64..1e5, target in 2usize..12) {
-            let step = nice_step(span, target);
-            let count = span / step;
-            prop_assert!(count <= target as f64 + 1e-9, "count {count}");
-            prop_assert!(count >= target as f64 / 10.0 - 1e-9, "count {count}");
-        }
+    #[test]
+    fn nice_step_gives_a_sane_tick_count() {
+        check!()
+            .with_generator((floats(0.001f64, 1e5), 2usize..12))
+            .cloned()
+            .for_each(|(span, target)| {
+                let step = nice_step(span, target);
+                let count = span / step;
+                assert!(count <= target as f64 + 1e-9, "count {count}");
+                assert!(count >= target as f64 / 10.0 - 1e-9, "count {count}");
+            });
+    }
 
-        #[test]
-        fn ticks_stay_in_range(min in -1e3f64..1e3, span in 0.01f64..1e3, target in 2usize..10) {
-            let r = Range { min, max: min + span };
-            for t in ticks(r, nice_step(span, target)) {
-                prop_assert!(t >= r.min - 1e-9 && t <= r.max + 1e-9);
-            }
-        }
+    #[test]
+    fn ticks_stay_in_range() {
+        check!()
+            .with_generator((floats(-1e3f64, 1e3), floats(0.01f64, 1e3), 2usize..10))
+            .cloned()
+            .for_each(|(min, span, target)| {
+                let r = Range {
+                    min,
+                    max: min + span,
+                };
+                for t in ticks(r, nice_step(span, target)) {
+                    assert!(t >= r.min - 1e-9 && t <= r.max + 1e-9);
+                }
+            });
     }
 }

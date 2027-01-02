@@ -763,8 +763,10 @@ fn render_config_location() -> impl IntoElement {
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
+
     use super::*;
-    use proptest::prelude::*;
+    use crate::testing::floats;
 
     #[test]
     fn fuel_tank_at_100_percent_keeps_no_value() {
@@ -793,19 +795,25 @@ mod tests {
         assert_eq!(Setting::WeightJackerDelay.display(&config), "50 ms");
     }
 
-    proptest! {
-        /// A value that the slider writes is in its range and reads back as the same value.
-        #[test]
-        fn write_then_read_stays_in_range(index in 0usize..ALL_SETTINGS.len(), value in -1000f32..2000.0) {
-            let setting = ALL_SETTINGS[index];
-            let (min, max, _, _) = setting.scale();
-            let mut config = OverlayConfig::default();
-            setting.write(&mut config, value);
-            let read = setting.read(&config);
-            prop_assert!(read >= min - 1e-3 && read <= max + 1e-3, "{setting:?}: {read}");
-            let mut again = config.clone();
-            setting.write(&mut again, read);
-            prop_assert!((setting.read(&again) - read).abs() < 1e-3);
-        }
+    /// A value that the slider writes is in its range and reads back as the same value.
+    #[test]
+    fn write_then_read_stays_in_range() {
+        check!()
+            .with_generator((0usize..ALL_SETTINGS.len(), floats(-1000.0f32, 2000.0)))
+            .cloned()
+            .for_each(|(index, value)| {
+                let setting = ALL_SETTINGS[index];
+                let (min, max, _, _) = setting.scale();
+                let mut config = OverlayConfig::default();
+                setting.write(&mut config, value);
+                let read = setting.read(&config);
+                assert!(
+                    read >= min - 1e-3 && read <= max + 1e-3,
+                    "{setting:?}: {read}"
+                );
+                let mut again = config.clone();
+                setting.write(&mut again, read);
+                assert!((setting.read(&again) - read).abs() < 1e-3);
+            });
     }
 }

@@ -1350,10 +1350,10 @@ impl Default for AppState {
 
 #[cfg(test)]
 mod tests {
-    use proptest::prelude::*;
+    use bolero::{check, generator::*};
+    use checking_protocol::DriverInfo;
 
     use super::*;
-    use checking_protocol::DriverInfo;
 
     #[test]
     fn test_lap_count_calculations() {
@@ -4168,58 +4168,83 @@ mod tests {
         (fuel >= 0.0).then_some(stops)
     }
 
-    proptest! {
-        #[test]
-        fn a_tank_for_exact_laps_has_no_extra_stop(
-            laps_per_tank in 1..60,
-            capacity in 5.0f32..120.0,
-            tanks in 1..4,
-        ) {
-            let rate = capacity / laps_per_tank as f32;
-            let total_laps = 1 + laps_per_tank * tanks;
-            let result = simulate_race_strategy(0.0, 0.5, total_laps, rate, capacity);
+    #[test]
+    fn a_tank_for_exact_laps_has_no_extra_stop() {
+        check!()
+            .with_generator((1i32..60, 5.0f32..120.0, 1i32..4))
+            .cloned()
+            .for_each(|(laps_per_tank, capacity, tanks)| {
+                let rate = capacity / laps_per_tank as f32;
+                let total_laps = 1 + laps_per_tank * tanks;
+                let result = simulate_race_strategy(0.0, 0.5, total_laps, rate, capacity);
 
-            prop_assert!(result.can_finish);
-            prop_assert_eq!(result.num_stops, tanks);
-        }
+                assert!(result.can_finish);
+                assert_eq!(result.num_stops, tanks);
+            });
+    }
 
-        #[test]
-        fn the_simulation_agrees_with_a_drive_lap_by_lap(
-            current_lap in 1..200,
-            laps_after in 0..200,
-            lap_dist_pct in prop_oneof![1 => Just(0.0f32), 4 => 0.0f32..0.999],
-            fuel_fraction in 0.0f32..=1.0,
-            capacity in 2.0f32..120.0,
-            rate in 0.5f32..8.0,
-        ) {
-            let fuel_level = fuel_fraction * capacity;
-            let total_laps = current_lap + laps_after;
-            let model = |rate: f64| {
-                stops_lap_by_lap(fuel_level, current_lap, lap_dist_pct, total_laps, rate, capacity)
-            };
-            let expected = model(f64::from(rate));
-            // Near the edge of a step, a rounding error can change the result.
-            prop_assume!(expected == model(f64::from(rate) * 1.0001));
-            prop_assume!(expected == model(f64::from(rate) * 0.9999));
+    #[test]
+    fn the_simulation_agrees_with_a_drive_lap_by_lap() {
+        check!()
+            .with_generator((
+                1i32..200,
+                0i32..200,
+                one_of((
+                    0.0f32..0.999,
+                    (0..1000u16).map_gen(|permille| f32::from(permille) / 1000.0),
+                )),
+                (0..=1000u16).map_gen(|permille| f32::from(permille) / 1000.0),
+                2.0f32..120.0,
+                0.5f32..8.0,
+            ))
+            .cloned()
+            .for_each(
+                |(current_lap, laps_after, lap_dist_pct, fuel_fraction, capacity, rate)| {
+                    let fuel_level = fuel_fraction * capacity;
+                    let total_laps = current_lap + laps_after;
+                    let model = |rate: f64| {
+                        stops_lap_by_lap(
+                            fuel_level,
+                            current_lap,
+                            lap_dist_pct,
+                            total_laps,
+                            rate,
+                            capacity,
+                        )
+                    };
+                    let expected = model(f64::from(rate));
+                    // Near the edge of a step, a rounding error can change the result.
+                    if expected != model(f64::from(rate) * 1.0001) {
+                        return;
+                    }
+                    if expected != model(f64::from(rate) * 0.9999) {
+                        return;
+                    }
 
-            let position = lap_position(current_lap, lap_dist_pct);
-            let result =
-                simulate_race_strategy(fuel_level, position, total_laps, rate, capacity);
-            let stops: Vec<i32> = result.pit_details.iter().map(|(lap, _)| *lap).collect();
-            prop_assert_eq!(result.num_stops as usize, stops.len());
-            prop_assert!(result.pit_details.iter().all(|(_, fill)| (0.0..=capacity).contains(fill)));
-            prop_assert_eq!(result.can_finish.then_some(stops), expected.clone());
+                    let position = lap_position(current_lap, lap_dist_pct);
+                    let result =
+                        simulate_race_strategy(fuel_level, position, total_laps, rate, capacity);
+                    let stops: Vec<i32> = result.pit_details.iter().map(|(lap, _)| *lap).collect();
+                    assert_eq!(result.num_stops as usize, stops.len());
+                    assert!(
+                        result
+                            .pit_details
+                            .iter()
+                            .all(|(_, fill)| (0.0..=capacity).contains(fill))
+                    );
+                    assert_eq!(result.can_finish.then_some(stops), expected.clone());
 
-            let mut state = AppState::new();
-            state.current_lap = current_lap;
-            state.latest_frame.session_laps_total = total_laps;
-            state.latest_frame.lap_dist_pct = lap_dist_pct;
-            state.latest_frame.fuel_level = fuel_level;
-            if let Some(stops) = expected {
-                let (pit_lap, fill) = state.calculate_pit_strategy(rate, capacity, 0.0);
-                prop_assert_eq!(pit_lap, stops.first().copied().unwrap_or(0));
-                prop_assert!((0.0..=capacity).contains(&fill));
-            }
-        }
+                    let mut state = AppState::new();
+                    state.current_lap = current_lap;
+                    state.latest_frame.session_laps_total = total_laps;
+                    state.latest_frame.lap_dist_pct = lap_dist_pct;
+                    state.latest_frame.fuel_level = fuel_level;
+                    if let Some(stops) = expected {
+                        let (pit_lap, fill) = state.calculate_pit_strategy(rate, capacity, 0.0);
+                        assert_eq!(pit_lap, stops.first().copied().unwrap_or(0));
+                        assert!((0.0..=capacity).contains(&fill));
+                    }
+                },
+            );
     }
 }

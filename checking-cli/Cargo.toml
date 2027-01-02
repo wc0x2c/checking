@@ -57,4 +57,4 @@ embed-resource = "3.0.12"
 
 [dev-dependencies]
 deku = { workspace = true }
-proptest = "1"
+bolero = "0.13"

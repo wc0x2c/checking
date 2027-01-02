@@ -317,11 +317,12 @@ pub fn analyze(state: &AppState, extra_liters: f32, capacity: f32) -> StrategyAn
 
 #[cfg(test)]
 mod tests {
+    use bolero::{check, generator::*};
     use checking_fuel::LapData;
-    use proptest::prelude::*;
 
     use super::*;
     use crate::scenario::Scenario;
+    use crate::testing::floats;
 
     const CAP: f32 = 60.0;
     const MARGIN: f32 = 0.5;
@@ -788,97 +789,164 @@ mod tests {
         assert_eq!(drivable_rate(2.0, None), fallback);
     }
 
-    proptest! {
-        #[test]
-        fn the_window_has_exactly_the_laps_that_add_no_stop(
-            current_lap in 1..100,
-            laps_after in 1..100,
-            lap_dist_pct in 0.0f32..0.999,
-            fuel_fraction in 0.0f32..=1.0,
-            capacity in 20.0f32..120.0,
-            reserve in 0.0f32..5.0,
-            rate in 0.5f32..8.0,
-        ) {
-            let total_laps = current_lap + laps_after;
-            let mut state = Scenario::MidRace.build();
-            state.latest_frame.session_laps_total = total_laps;
-            put_car(&mut state, current_lap, lap_dist_pct, fuel_fraction * capacity);
-            let plan = simulate_plan(&state, rate, capacity, reserve);
-            prop_assume!(plan.can_finish && plan.num_stops > 0);
+    #[test]
+    fn the_window_has_exactly_the_laps_that_add_no_stop() {
+        check!()
+            .with_generator((
+                1i32..100,
+                1i32..100,
+                floats(0.0f32, 0.999),
+                floats(0.0f32, 1.0),
+                floats(20.0f32, 120.0),
+                floats(0.0f32, 5.0),
+                floats(0.5f32, 8.0),
+            ))
+            .cloned()
+            .for_each(
+                |(
+                    current_lap,
+                    laps_after,
+                    lap_dist_pct,
+                    fuel_fraction,
+                    capacity,
+                    reserve,
+                    rate,
+                )| {
+                    let total_laps = current_lap + laps_after;
+                    let mut state = Scenario::MidRace.build();
+                    state.latest_frame.session_laps_total = total_laps;
+                    put_car(
+                        &mut state,
+                        current_lap,
+                        lap_dist_pct,
+                        fuel_fraction * capacity,
+                    );
+                    let plan = simulate_plan(&state, rate, capacity, reserve);
+                    if !plan.can_finish || plan.num_stops == 0 {
+                        return;
+                    }
 
-            let fuel_after_lap = f64::from(state.fuel_after_lap(rate));
-            let usable = f64::from(capacity - reserve);
-            let laps_at = |rate: f64| -> Vec<i32> {
-                let laps_per_tank = (usable / rate) as i32;
-                (current_lap..total_laps)
-                    .filter(|lap| {
-                        *lap == current_lap || f64::from(lap - current_lap) * rate <= fuel_after_lap
-                    })
-                    .filter(|lap| total_laps - lap <= plan.num_stops * laps_per_tank)
-                    .collect()
-            };
-            let laps = laps_at(f64::from(rate));
-            // Near the edge of a step, a rounding error can change the result.
-            prop_assume!(laps == laps_at(f64::from(rate) * 1.0001));
-            prop_assume!(laps == laps_at(f64::from(rate) * 0.9999));
+                    let fuel_after_lap = f64::from(state.fuel_after_lap(rate));
+                    let usable = f64::from(capacity - reserve);
+                    let laps_at = |rate: f64| -> Vec<i32> {
+                        let laps_per_tank = (usable / rate) as i32;
+                        (current_lap..total_laps)
+                            .filter(|lap| {
+                                *lap == current_lap
+                                    || f64::from(lap - current_lap) * rate <= fuel_after_lap
+                            })
+                            .filter(|lap| total_laps - lap <= plan.num_stops * laps_per_tank)
+                            .collect()
+                    };
+                    let laps = laps_at(f64::from(rate));
+                    // Near the edge of a step, a rounding error can change the result.
+                    if laps != laps_at(f64::from(rate) * 1.0001) {
+                        return;
+                    }
+                    if laps != laps_at(f64::from(rate) * 0.9999) {
+                        return;
+                    }
 
-            let window = compute_pit_window(&state, rate, capacity, reserve).unwrap();
-            prop_assert_eq!((window.earliest_lap..=window.latest_lap).collect::<Vec<_>>(), laps);
-        }
+                    let window = compute_pit_window(&state, rate, capacity, reserve).unwrap();
+                    assert_eq!(
+                        (window.earliest_lap..=window.latest_lap).collect::<Vec<_>>(),
+                        laps
+                    );
+                },
+            );
+    }
 
-        #[test]
-        fn the_budget_keeps_the_stop_count(
-            current_lap in 1..100,
-            laps_after in 0..100,
-            lap_dist_pct in prop_oneof![1 => Just(0.0f32), 4 => 0.0f32..0.999],
-            fuel_fraction in 0.0f32..=1.0,
-            capacity in 20.0f32..120.0,
-            reserve in 0.0f32..5.0,
-            rate in 0.5f32..8.0,
-            push_ratio in proptest::option::of(0.9f32..1.5),
-        ) {
-            let mut state = Scenario::MidRace.build();
-            state.latest_frame.session_laps_total = current_lap + laps_after;
-            put_car(&mut state, current_lap, lap_dist_pct, fuel_fraction * capacity);
-            let push = push_ratio.map(|ratio| ratio * rate);
+    #[test]
+    fn the_budget_keeps_the_stop_count() {
+        check!()
+            .with_generator((
+                1i32..100,
+                0i32..100,
+                floats(0.0f32, 0.999),
+                floats(0.0f32, 1.0),
+                floats(20.0f32, 120.0),
+                floats(0.0f32, 5.0),
+                floats(0.5f32, 8.0),
+                one_of((constant(None), floats(0.9f32, 1.5).map_gen(Some))),
+            ))
+            .cloned()
+            .for_each(
+                |(
+                    current_lap,
+                    laps_after,
+                    lap_dist_pct,
+                    fuel_fraction,
+                    capacity,
+                    reserve,
+                    rate,
+                    push_ratio,
+                )| {
+                    let mut state = Scenario::MidRace.build();
+                    state.latest_frame.session_laps_total = current_lap + laps_after;
+                    put_car(
+                        &mut state,
+                        current_lap,
+                        lap_dist_pct,
+                        fuel_fraction * capacity,
+                    );
+                    let push = push_ratio.map(|ratio| ratio * rate);
 
-            if let Some(budget) = compute_max_sustainable(&state, rate, push, capacity, reserve) {
-                let plan = simulate_plan(&state, rate, capacity, reserve);
-                let at_budget = simulate_plan(&state, budget.fuel_per_lap, capacity, reserve);
-                prop_assert!(at_budget.can_finish);
-                prop_assert!(at_budget.num_stops <= plan.num_stops);
-                prop_assert!(budget.fuel_per_lap <= drivable_rate(rate, push));
-            }
-        }
+                    if let Some(budget) =
+                        compute_max_sustainable(&state, rate, push, capacity, reserve)
+                    {
+                        let plan = simulate_plan(&state, rate, capacity, reserve);
+                        let at_budget =
+                            simulate_plan(&state, budget.fuel_per_lap, capacity, reserve);
+                        assert!(at_budget.can_finish);
+                        assert!(at_budget.num_stops <= plan.num_stops);
+                        assert!(budget.fuel_per_lap <= drivable_rate(rate, push));
+                    }
+                },
+            );
+    }
 
-        #[test]
-        fn rates_are_ordered(
-            laps in proptest::collection::vec(
-                (0.5f32..6.0, prop::bool::weighted(0.1), prop::bool::weighted(0.1)),
-                0..60,
-            ),
-            total_laps in 1..300,
-        ) {
-            let mut state = AppState::new();
-            state.latest_frame.session_laps_total = total_laps;
-            state.lap_data = (1..)
-                .zip(laps)
-                .map(|(lap_number, (fuel_used, is_yellow, had_pit_activity))| LapData {
-                    lap_number,
-                    fuel_used,
-                    green_flag_count: 1,
-                    yellow_flag_count: u64::from(is_yellow),
-                    had_pit_activity,
-                })
-                .collect();
-            let rates = Rates::from_state(&state, total_laps);
-            let known: Vec<f32> = [rates.low, rates.avg, rates.push, rates.max]
-                .into_iter()
-                .flatten()
-                .collect();
+    #[test]
+    fn rates_are_ordered() {
+        check!()
+            .with_generator((
+                produce::<Vec<(f32, bool, bool)>>()
+                    .with()
+                    .len(0usize..60)
+                    .values((
+                        floats(0.5f32, 6.0),
+                        produce::<bool>().with().weight(0.1),
+                        produce::<bool>().with().weight(0.1),
+                    )),
+                1i32..300,
+            ))
+            .cloned()
+            .for_each(|(laps, total_laps)| {
+                let mut state = AppState::new();
+                state.latest_frame.session_laps_total = total_laps;
+                state.lap_data = (1..)
+                    .zip(laps)
+                    .map(
+                        |(lap_number, (fuel_used, is_yellow, had_pit_activity))| LapData {
+                            lap_number,
+                            fuel_used,
+                            green_flag_count: 1,
+                            yellow_flag_count: u64::from(is_yellow),
+                            had_pit_activity,
+                        },
+                    )
+                    .collect();
+                let rates = Rates::from_state(&state, total_laps);
+                let known: Vec<f32> = [rates.low, rates.avg, rates.push, rates.max]
+                    .into_iter()
+                    .flatten()
+                    .collect();
 
-            prop_assert!(known.is_empty() || known.len() == 4);
-            prop_assert!(known.windows(2).all(|pair| pair[0] <= pair[1] * 1.00001), "{:?}", known);
-        }
+                assert!(known.is_empty() || known.len() == 4);
+                assert!(
+                    known.windows(2).all(|pair| pair[0] <= pair[1] * 1.00001),
+                    "{:?}",
+                    known
+                );
+            });
     }
 }

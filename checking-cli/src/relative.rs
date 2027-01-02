@@ -105,8 +105,10 @@ fn driver_est_time_in_player_scale(player: &DriverInfo, driver: &DriverInfo) -> 
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
+
     use super::*;
-    use proptest::prelude::*;
+    use crate::testing::floats;
 
     const CLASS_LAP_TIME_S: f32 = 120.0;
     const TOLERANCE_S: f32 = 1e-3;
@@ -226,22 +228,21 @@ mod tests {
         assert!((gap.time_delta - -0.01 * FALLBACK_LAP_TIME_S).abs() < TOLERANCE_S);
     }
 
-    proptest! {
-        // For two cars in the same class at a constant speed, the time gap
-        // agrees with the track gap, on each side of the line.
-        #[test]
-        fn time_gap_agrees_with_track_gap(
-            player_pct in 0.001f32..0.999,
-            driver_pct in 0.001f32..0.999,
-            lap in 1i32..50,
-        ) {
-            let player = car(0, lap, player_pct, CLASS_LAP_TIME_S);
-            let driver = car(1, lap, driver_pct, CLASS_LAP_TIME_S);
+    // For two cars in the same class at a constant speed, the time gap
+    // agrees with the track gap, on each side of the line.
+    #[test]
+    fn time_gap_agrees_with_track_gap() {
+        check!()
+            .with_generator((floats(0.001f32, 0.999), floats(0.001f32, 0.999), 1i32..50))
+            .cloned()
+            .for_each(|(player_pct, driver_pct, lap)| {
+                let player = car(0, lap, player_pct, CLASS_LAP_TIME_S);
+                let driver = car(1, lap, driver_pct, CLASS_LAP_TIME_S);
 
-            let gap = relative_gap(&player, &driver);
+                let gap = relative_gap(&player, &driver);
 
-            prop_assert!((-0.5..=0.5).contains(&gap.track_delta));
-            prop_assert!((gap.time_delta - gap.track_delta * CLASS_LAP_TIME_S).abs() < 0.01);
-        }
+                assert!((-0.5..=0.5).contains(&gap.track_delta));
+                assert!((gap.time_delta - gap.track_delta * CLASS_LAP_TIME_S).abs() < 0.01);
+            });
     }
 }
