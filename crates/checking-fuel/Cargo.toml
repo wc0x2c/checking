@@ -16,3 +16,6 @@ bench = false
 [dependencies]
 checking-protocol = { path = "../checking-protocol", version = "0.1.1" }
 chrono = "0.4"
+
+[dev-dependencies]
+proptest = "1"
