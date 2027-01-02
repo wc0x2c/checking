@@ -14,5 +14,5 @@ categories = ["games", "simulation"]
 bench = false
 
 [dependencies]
-checking-protocol = { path = "../checking-protocol", version = "0.1.1" }
+checking-protocol = { path = "../checking-protocol", version = "0.1.2" }
 chrono = "0.4"

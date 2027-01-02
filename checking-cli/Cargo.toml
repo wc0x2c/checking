@@ -23,9 +23,9 @@ bench = false
 screenshots = ["dep:image", "dep:rust-embed", "gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
-checking-protocol = { path = "../crates/checking-protocol", version = "0.1.1" }
-checking-fuel = { path = "../crates/checking-fuel", version = "0.1.1" }
-checking-iracingio = { path = "../crates/checking-iracingio", version = "0.1.1" }
+checking-protocol = { path = "../crates/checking-protocol", version = "0.1.2" }
+checking-fuel = { path = "../crates/checking-fuel", version = "0.1.2" }
+checking-iracingio = { path = "../crates/checking-iracingio", version = "0.1.2" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 gpui-component = "1.1.0"
