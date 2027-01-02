@@ -1,4 +1,4 @@
-use checking_protocol::TelemetryFrame;
+use checking_protocol::{DriverInfo, TelemetryFrame};
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -323,10 +323,14 @@ pub fn simulate_race_strategy(
     }
 }
 
+fn race_leader(frame: &TelemetryFrame) -> Option<&DriverInfo> {
+    frame.drivers.iter().find(|driver| driver.position == 1)
+}
+
 /// The number of full laps that the leader is in front, from a position in the middle of a lap.
 /// Returns 0 when the frame does not have the leader.
 fn laps_down_in_lap(frame: &TelemetryFrame) -> i32 {
-    let Some(leader) = frame.drivers.iter().find(|driver| driver.position == 1) else {
+    let Some(leader) = race_leader(frame) else {
         return 0;
     };
     let is_behind_on_track = leader.lap_dist_pct < frame.lap_dist_pct;
@@ -431,6 +435,9 @@ pub struct AppState {
     // Times of the last green laps, in seconds.
     green_lap_times: VecDeque<f32>,
 
+    // Times of the last laps of the race leader without a yellow flag, in seconds.
+    leader_lap_times: VecDeque<f32>,
+
     /// The session time at which the time limit ends. `None` if the session has no time limit.
     time_limit_end: Option<f64>,
 }
@@ -478,6 +485,7 @@ impl AppState {
             lap_start_time: 0.0,
             is_refuel_counted: false,
             green_lap_times: VecDeque::with_capacity(LAP_TIME_SAMPLES),
+            leader_lap_times: VecDeque::with_capacity(LAP_TIME_SAMPLES),
             time_limit_end: None,
         }
     }
@@ -621,6 +629,7 @@ impl AppState {
         self.lap_start_time = 0.0;
         self.is_refuel_counted = false;
         self.green_lap_times.clear();
+        self.leader_lap_times.clear();
         self.time_limit_end = None;
         // last_session_num is not reset, so that the next session change can be found.
     }
@@ -729,6 +738,8 @@ impl AppState {
             // Update the last known value.
             *last_laps_since_pit = current_laps_since_pit;
         }
+
+        self.record_leader_lap(&frame);
 
         // Learn car lengths at the moment when the player car clears a car that was alongside. This
         // must run before latest_frame is replaced, so that the previous CarLeftRight value is
@@ -907,6 +918,22 @@ impl AppState {
         });
     }
 
+    /// Records the lap time of the race leader when the leader starts a new lap.
+    fn record_leader_lap(&mut self, frame: &TelemetryFrame) {
+        let Some(leader) = race_leader(frame) else {
+            return;
+        };
+        let is_new_lap = race_leader(&self.latest_frame)
+            .is_some_and(|before| before.car_idx == leader.car_idx && before.lap < leader.lap);
+        if is_new_lap && !self.is_yellow_flag && leader.lap_last_time > 0.0 {
+            push_sample(
+                &mut self.leader_lap_times,
+                leader.lap_last_time,
+                LAP_TIME_SAMPLES,
+            );
+        }
+    }
+
     pub fn update_hz(&mut self, frames_in_last_second: u64) {
         self.current_hz = frames_in_last_second;
     }
@@ -1068,28 +1095,75 @@ impl AppState {
             return self.current_lap;
         }
 
-        let leader_laps = if has_lap_limit {
+        let total_laps = if has_lap_limit {
+            let laps_in_distance = frame.session_laps_total - self.laps_down;
             // Before the start, the clock is possibly not the clock of the race.
             let laps_in_time = if frame.session_state >= SESSION_STATE_RACING {
-                self.leader_laps_from_time()
+                self.laps_from_time()
             } else {
                 None
             };
-            laps_in_time.map_or(frame.session_laps_total, |laps| {
-                laps.min(frame.session_laps_total)
-            })
+            laps_in_time.map_or(laps_in_distance, |laps| laps.min(laps_in_distance))
         } else if (1..NO_LAP_LIMIT).contains(&frame.session_laps_remain_ex) {
-            frame.leader_lap + frame.session_laps_remain_ex
+            frame.leader_lap + frame.session_laps_remain_ex - self.laps_down
         } else {
-            self.leader_laps_from_time()
-                .unwrap_or(frame.leader_lap.max(10) + 20)
-        };
-        let total_laps = (leader_laps - self.laps_down).clamp(0, NO_LAP_LIMIT);
+            self.laps_from_time()
+                .unwrap_or(frame.leader_lap.max(10) + 20 - self.laps_down)
+        }
+        .clamp(0, NO_LAP_LIMIT);
         if frame.session_flags & CHECKERED_FLAG != 0 {
             total_laps.min(self.current_lap)
         } else {
             total_laps
         }
+    }
+
+    /// Estimates the laps that the player car drives in a timed session. Returns `None` when the
+    /// session has no time limit or when there is no lap time.
+    ///
+    /// The player finishes the lap that they are on when the leader finishes.
+    fn laps_from_time(&self) -> Option<i32> {
+        let frame = &self.latest_frame;
+        let leader_laps = self.leader_laps_from_time()?;
+        let leader = race_leader(frame).filter(|leader| {
+            leader.car_idx != frame.player_car_idx
+                && leader.lap == frame.leader_lap.max(self.current_lap)
+        });
+        let (Some(leader), Some(lap_time)) = (leader, self.lap_time_estimate()) else {
+            return Some(leader_laps - self.laps_down);
+        };
+
+        let leader_position = f64::from(leader.lap - 1) + f64::from(leader.lap_dist_pct);
+        let time_to_finish =
+            (f64::from(leader_laps) - leader_position) * self.leader_lap_time(leader, lap_time);
+        let laps_at_finish = f64::from(self.lap_progress()) + time_to_finish / lap_time;
+        let full_laps = (laps_at_finish.ceil() as i32 - 1).max(0);
+        Some(self.current_lap.saturating_add(full_laps))
+    }
+
+    /// Estimates the time of a lap of the leader in seconds, from the lap time of the player if the
+    /// leader has no recorded laps.
+    fn leader_lap_time(&self, leader: &DriverInfo, player_lap_time: f64) -> f64 {
+        median(&self.leader_lap_times).map_or_else(
+            || {
+                let class_ratio = self
+                    .player_class_lap_time()
+                    .filter(|_| leader.class_est_lap_time > 0.0)
+                    .map_or(1.0, |seconds| leader.class_est_lap_time / seconds);
+                player_lap_time * f64::from(class_ratio)
+            },
+            f64::from,
+        )
+    }
+
+    fn player_class_lap_time(&self) -> Option<f32> {
+        let frame = &self.latest_frame;
+        frame
+            .drivers
+            .iter()
+            .find(|driver| driver.car_idx == frame.player_car_idx)
+            .map(|player| player.class_est_lap_time)
+            .filter(|seconds| *seconds > 0.0)
     }
 
     /// Estimates the laps of the leader in a timed session. Returns `None` when the session has no
@@ -1114,13 +1188,16 @@ impl AppState {
             return None;
         }
 
+        let player_lap_time = self.lap_time_estimate()?;
+        let leader = race_leader(frame).filter(|leader| leader.lap == leader_lap);
         // Without the position of the leader, use the middle of the lap.
-        let leader_progress = frame
-            .drivers
-            .iter()
-            .find(|driver| driver.position == 1 && driver.lap == leader_lap)
-            .map_or(0.5, |leader| f64::from(leader.lap_dist_pct));
-        let laps_in_time = time_remain / self.lap_time_estimate()?;
+        let leader_progress = leader.map_or(0.5, |leader| f64::from(leader.lap_dist_pct));
+        let leader_lap_time = leader
+            .filter(|leader| leader.car_idx != frame.player_car_idx)
+            .map_or(player_lap_time, |leader| {
+                self.leader_lap_time(leader, player_lap_time)
+            });
+        let laps_in_time = time_remain / leader_lap_time;
         // The leader finishes the lap in which the time ends.
         Some(leader_lap.saturating_add((leader_progress + laps_in_time) as i32))
     }
@@ -1128,20 +1205,12 @@ impl AppState {
     /// Estimates the time of a green lap in seconds.
     fn lap_time_estimate(&self) -> Option<f64> {
         let frame = &self.latest_frame;
-        let class_lap_time = || {
-            frame
-                .drivers
-                .iter()
-                .find(|driver| driver.car_idx == frame.player_car_idx)
-                .map(|player| player.class_est_lap_time)
-                .filter(|seconds| *seconds > 0.0)
-        };
         let session_average = || {
             (self.current_lap >= 2 && frame.session_time > 0.0)
                 .then(|| frame.session_time / f64::from(self.current_lap))
         };
         median(&self.green_lap_times)
-            .or_else(class_lap_time)
+            .or_else(|| self.player_class_lap_time())
             .map(f64::from)
             .or_else(session_average)
     }
@@ -1351,7 +1420,6 @@ impl Default for AppState {
 #[cfg(test)]
 mod tests {
     use bolero::{check, generator::*};
-    use checking_protocol::DriverInfo;
 
     use super::*;
 
@@ -4012,6 +4080,91 @@ mod tests {
             });
             assert_eq!(car.state.get_effective_total_laps(), total_laps);
         }
+    }
+
+    #[test]
+    fn a_timed_race_ends_when_the_leader_finishes() {
+        const LEADER_START: f64 = 0.3;
+
+        check!()
+            .with_generator((60u32..120, 1000u32..1100, 0u32..300, 900u32..3600))
+            .cloned()
+            .for_each(
+                |(leader_lap_time, pace_permille, start_permille, seconds)| {
+                    let leader_lap_time = f64::from(leader_lap_time);
+                    let lap_time = leader_lap_time * f64::from(pace_permille) / 1000.0;
+                    let start = f64::from(start_permille) / 1000.0;
+                    let seconds = f64::from(seconds);
+                    let leader_at = |time: f64| LEADER_START + time / leader_lap_time;
+                    let player_at = |time: f64| start + time / lap_time;
+
+                    let leader_finish = leader_at(seconds).floor() + 1.0;
+                    let finish_time = (leader_finish - LEADER_START) * leader_lap_time;
+                    let player_finish = player_at(finish_time);
+                    // Near the line, a rounding error can change the result.
+                    if (player_finish - player_finish.round()).abs() < 0.01
+                        || (leader_at(seconds) - leader_at(seconds).round()).abs() < 0.01
+                    {
+                        return;
+                    }
+                    let expected = player_finish as i32 + 1;
+
+                    let frame_at = |position: f64| {
+                        let time = (position - start) * lap_time;
+                        let leader_position = leader_at(time);
+                        let mut leader = DriverInfo::new(0, "", "", "", 0).with_track_position(
+                            1,
+                            leader_position as i32 + 1,
+                            leader_position.fract() as f32,
+                        );
+                        leader.lap_last_time = leader_lap_time as f32;
+                        TelemetryFrame {
+                            lap_current: position as i32 + 1,
+                            leader_lap: leader.lap,
+                            lap_dist_pct: position.fract() as f32,
+                            fuel_level: 100.0 - position as f32,
+                            session_time: 100.0 + time,
+                            player_car_idx: 1,
+                            drivers: vec![leader],
+                            ..timed_race(1, seconds - time)
+                        }
+                    };
+                    let mut car = Car::new(frame_at(start));
+                    // Each lap has a frame at the line and a frame in the middle.
+                    for half_lap in 1.. {
+                        let position = f64::from(half_lap) / 2.0;
+                        if (position - start) * lap_time >= seconds {
+                            break;
+                        }
+                        if position < start {
+                            continue;
+                        }
+                        car.send(|frame| *frame = frame_at(position));
+                        if position >= 3.0 {
+                            let total_laps = car.state.get_effective_total_laps();
+                            assert_eq!(total_laps, expected, "at position {position}");
+                        }
+                    }
+                },
+            );
+    }
+
+    #[test]
+    fn a_faster_class_of_the_leader_gives_fewer_laps() {
+        let mut leader = DriverInfo::new(0, "", "", "", 0).with_track_position(1, 1, 0.5);
+        leader.class_est_lap_time = 80.0;
+        let mut player = DriverInfo::new(1, "", "", "", 0).with_track_position(2, 1, 0.25);
+        player.class_est_lap_time = 100.0;
+        let car = Car::new(TelemetryFrame {
+            lap_current: 1,
+            lap_dist_pct: 0.25,
+            player_car_idx: 1,
+            drivers: vec![leader, player],
+            ..timed_race(1, 1010.0)
+        });
+
+        // The leader finishes lap 14 after 1080 s. The player is then at 11.05 laps.
+        assert_eq!(car.state.get_effective_total_laps(), 12);
     }
 
     #[test]
