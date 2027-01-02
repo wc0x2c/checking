@@ -7,5 +7,5 @@ image = "checking-cross-win-ai:latest"
 # the `gpui-shaders` just recipe. cross 0.2.5 does not put the project at the
 # same path in the container, so the directory also needs a volume.
 [build.env]
-passthrough = ["GPUI_SHADERS_DIR"]
+passthrough = ["CHECKING_COMMIT", "GPUI_SHADERS_DIR"]
 volumes = ["GPUI_SHADERS_DIR"]
