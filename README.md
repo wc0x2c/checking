@@ -12,7 +12,8 @@ and a radar of the cars alongside.
 It also has [tools for the Dallara IR18](#dallara-ir18-tools) on ovals: an
 anti-roll bar chart, ride height graphs and weight jacker buttons.
 
-Run it on the Windows computer that runs iRacing.
+Run it on the Windows computer that runs iRacing. The screenshots below show
+simulated data.
 
 ## Installation
 Most people should use the ready-made program:
@@ -42,18 +43,24 @@ The Errors page shows problems with the connection and the settings. The log is
 in `%APPDATA%\checking\checking.log`. On Linux, the app writes its log to the
 terminal, and its settings are in `~/.config/checking/overlay_config.toml`.
 
+## Fuel page
+The chart shows the fuel use of each lap. The timeline shows when to stop for each
+fuel rate, and what happens if you stop at the end of this lap.
+
+![Fuel page with the fuel use chart and the stint timeline](docs/pages/fuel.png)
+
 ## Overlays
 Turn on each overlay on the Options page. Unlock the overlays there to move them.
 Locked overlays show only while the app gets data from iRacing.
 
-| Overlay | Contents |
-|---------|----------|
-| Laps Remaining | Laps to the end of the race |
-| Fuel to Add | Fuel that the pit menu adds, and the fuel that each strategy needs |
-| AVG, PUSH, LOW and MAX Laps Left | Laps on the current fuel, and the spare or missing fuel at the finish. Each strategy has its own overlay. |
-| Relative Standings | Time gaps to the cars near you on the track, with a minimap |
-| Pedal Inputs | Graph of the throttle, brake and clutch for the last 20 seconds. You can change the time. |
-| Radar Left and Radar Right | Position of a car that is alongside |
+| Overlay | Contents | Screenshot |
+|---------|----------|------------|
+| Laps Remaining | Laps to the end of the race | ![Laps Remaining overlay](docs/overlays/laps-remaining.png) |
+| Fuel to Add | Fuel that the pit menu adds, and the fuel that each strategy needs | ![Fuel to Add overlay](docs/overlays/fuel-to-add.png) |
+| AVG, PUSH, LOW and MAX Laps Left | Laps on the current fuel, and the spare or missing fuel at the finish. Each strategy has its own overlay. | ![AVG, PUSH, LOW and MAX Laps Left overlay](docs/overlays/laps-left.png) |
+| Relative Standings | Time gaps to the cars near you on the track, with a minimap | ![Relative Standings overlay](docs/overlays/relative.png) |
+| Pedal Inputs | Graph of the throttle, brake and clutch for the last 20 seconds. You can change the time. | ![Pedal Inputs overlay](docs/overlays/pedal-inputs.png) |
+| Radar Left and Radar Right | Position of a car that is alongside | ![Radar Left and Radar Right overlay](docs/overlays/radar.png) |
 
 ## Dallara IR18 tools
 These tools are made for the Dallara IR18 on ovals.
@@ -69,6 +76,8 @@ while iRacing has the focus.
 
 The Telemetry page reads the `.ibt` files in `Documents\iRacing\telemetry`. To
 record one, push Alt+L in the car. When you leave the car, click Refresh.
+
+![Telemetry page with the ride heights and tire temperatures of a lap](docs/pages/telemetry.png)
 
 ## Crates
 You can use the libraries to read iRacing telemetry in your own tool.
