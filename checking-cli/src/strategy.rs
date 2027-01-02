@@ -8,7 +8,7 @@
 //! run the same code as the GUI. The tab and the overlays all read from here, so they always
 //! agree. All functions are pure: `&AppState` in, plain data out.
 
-use checking_fuel::{AppState, PlanStart, SimulationResult};
+use checking_fuel::{AppState, PlanStart, SimulationResult, laps_on_fuel};
 
 /// Minimum fuel per lap rate that the code can divide by. It covers the `unknown estimate` and
 /// `zero rate` cases, so that the code does not need `> 0.0` checks in many locations.
@@ -280,7 +280,7 @@ pub fn compute_pit_window(
     let next_stop = state.current_lap;
 
     // Number of laps for a full tank, minus the safety margin.
-    let laps_on_full = ((capacity - extra_liters).max(0.0) / reference) as i32;
+    let laps_on_full = laps_on_fuel((capacity - extra_liters).max(0.0), reference) as i32;
 
     // The first lap from which one full tank gets to the flag. If the car cannot get there, more
     // stops are necessary, and each lap up to the latest lap is a valid stop.

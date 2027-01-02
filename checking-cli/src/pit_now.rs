@@ -1,6 +1,6 @@
 //! The PIT NOW plan: what occurs if the car stops at the end of the current lap.
 
-use checking_fuel::AppState;
+use checking_fuel::{AppState, laps_on_fuel};
 
 use crate::strategy::{MIN_RATE, Rates, drivable_rate};
 
@@ -36,7 +36,7 @@ impl PitNow {
             .filter(|laps| *laps > 0)?;
 
         let usable = capacity - extra_liters;
-        let laps_per_tank = (usable / rate) as u32;
+        let laps_per_tank = laps_on_fuel(usable, rate) as u32;
         if laps_per_tank == 0 {
             return None;
         }
@@ -257,6 +257,22 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_tank_for_exact_laps_has_no_extra_stop(
+            laps_per_tank in 1..60,
+            capacity in 5.0f32..120.0,
+            tanks in 1..4,
+        ) {
+            let rates = Rates {
+                avg: Some(capacity / laps_per_tank as f32),
+                ..RATES
+            };
+            let state = mid_lap_12(12 + laps_per_tank * tanks, 0.0);
+            let plan = PitNow::new(&state, &rates, capacity, 0.0).unwrap();
+
+            prop_assert_eq!(plan.pit_laps.len() as i32, tanks);
+        }
+
         #[test]
         fn the_plan_is_feasible(
             total_laps in 13..300,

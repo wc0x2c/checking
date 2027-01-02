@@ -220,6 +220,15 @@ pub fn get_effective_fuel_capacity(base_capacity: f32, fuel_tank_pct: Option<f32
     }
 }
 
+/// The number of laps that the fuel is sufficient for.
+///
+/// The result is a little high, because a tank for exactly 29 laps can give 28.999998 after the
+/// division. Without this, the plan has one stop too many.
+pub fn laps_on_fuel(fuel: f32, fuel_per_lap: f32) -> f32 {
+    const ROUNDING: f32 = 1e-6;
+    fuel / fuel_per_lap * (1.0 + ROUNDING)
+}
+
 /// Simulation result for a fuel strategy.
 #[derive(Debug, Clone)]
 pub struct SimulationResult {
@@ -245,11 +254,11 @@ pub fn simulate_race_strategy(
     let mut pit_details: Vec<(i32, f32)> = Vec::new();
 
     while remaining_laps > 0.0 {
-        let laps_on_current_fuel = fuel / fuel_per_lap;
+        let laps_on_current_fuel = laps_on_fuel(fuel, fuel_per_lap);
 
         if laps_on_current_fuel >= remaining_laps {
             // The car can finish. Calculate the margin.
-            let fuel_at_finish = fuel - (remaining_laps * fuel_per_lap);
+            let fuel_at_finish = (fuel - remaining_laps * fuel_per_lap).max(0.0);
             return SimulationResult {
                 num_stops,
                 fuel_margin: fuel_at_finish,
@@ -281,10 +290,8 @@ pub fn simulate_race_strategy(
 
         // Refuel for the remaining laps, with the tank capacity as the limit.
         let fuel_needed = remaining_laps * fuel_per_lap;
-        if fuel_needed <= fuel_capacity {
-            // Do not divide this fuel by the rate to test if the car can finish. The division can
-            // round to less than `remaining_laps`, and then the result has one stop too many.
-            pit_details.push((pit_lap, fuel_needed));
+        if laps_on_fuel(fuel_capacity, fuel_per_lap) >= remaining_laps {
+            pit_details.push((pit_lap, fuel_needed.min(fuel_capacity)));
             return SimulationResult {
                 num_stops,
                 fuel_margin: 0.0,
@@ -297,7 +304,7 @@ pub fn simulate_race_strategy(
 
         // If the tank is too small for 1 lap, the race cannot be finished. A value that is not a
         // number also stops here, because the car would never get to the finish.
-        let is_sufficient_for_a_lap = fuel >= fuel_per_lap;
+        let is_sufficient_for_a_lap = laps_on_fuel(fuel, fuel_per_lap) >= 1.0;
         if !is_sufficient_for_a_lap {
             return SimulationResult {
                 num_stops,
@@ -4136,6 +4143,20 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn a_tank_for_exact_laps_has_no_extra_stop(
+            laps_per_tank in 1..60,
+            capacity in 5.0f32..120.0,
+            tanks in 1..4,
+        ) {
+            let rate = capacity / laps_per_tank as f32;
+            let total_laps = 1 + laps_per_tank * tanks;
+            let result = simulate_race_strategy(0.0, 0.5, total_laps, rate, capacity);
+
+            prop_assert!(result.can_finish);
+            prop_assert_eq!(result.num_stops, tanks);
+        }
+
         #[test]
         fn the_simulation_agrees_with_a_drive_lap_by_lap(
             current_lap in 1..200,
