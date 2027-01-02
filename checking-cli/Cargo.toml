@@ -11,7 +11,7 @@ repository.workspace = true
 rust-version = "1.101"
 keywords.workspace = true
 categories = ["games", "gui"]
-include = ["build.rs", "icon/**", "src/**", "LICENSE-*"]
+include = ["build.rs", "icon/**", "src/**", "CHANGELOG.md", "LICENSE-*"]
 
 [[bin]]
 name = "checking"
