@@ -41,6 +41,12 @@ const MAX_PRESSES: u32 = 40;
 /// A larger delay in the config file would block the key presses for up to 49 days.
 const MAX_DELAY_MS: u32 = 1000;
 
+/// The longest time to hold a key down. A game could repeat a key that is down for a long time.
+const MAX_HOLD: Duration = Duration::from_millis(50);
+
+/// The number of times to try a key press that Windows refuses.
+const MAX_TRIES: u32 = 5;
+
 /// Settings of the weight jacker buttons. The defaults are the values of the Pulover macro that this
 /// function replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -155,8 +161,14 @@ pub trait Keyboard {
     /// Tells if iRacing has the focus, so that it gets the key presses.
     fn is_game_focused(&mut self) -> bool;
 
-    /// Presses and releases the arrow key one time.
-    fn tap(&mut self, direction: Direction);
+    /// Sends a press or a release of the arrow key. Returns false if the system refused it.
+    fn send(&mut self, direction: Direction, action: KeyAction) -> bool;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Press,
+    Release,
 }
 
 /// Reads the buttons and sends the keys. `sleep` waits for a duration; the tests give a function
@@ -170,8 +182,13 @@ pub struct Worker<J, K, S> {
     config_before: WeightJackerConfig,
     /// The key presses that wait to be sent, in the order of the button presses.
     queue: VecDeque<Direction>,
-    /// Time until the next key press can be sent. Only `sleep` lets time go by, because a read and
-    /// a key press take almost no time. Thus the worker counts this time down with each sleep.
+    /// The key that is down.
+    key_down: Option<Direction>,
+    /// The number of times that the system refused the next key press.
+    refused_tries: u32,
+    /// Time until the next press or release can be sent. Only `sleep` lets time go by, because a
+    /// read and a key press take almost no time. Thus the worker counts this time down with each
+    /// sleep.
     wait: Duration,
 }
 
@@ -184,6 +201,8 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
             detector: PressDetector::default(),
             config_before: WeightJackerConfig::default(),
             queue: VecDeque::new(),
+            key_down: None,
+            refused_tries: 0,
             wait: Duration::ZERO,
         }
     }
@@ -197,7 +216,9 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
             // off, and a button held when the function goes on is not a press.
             self.detector = PressDetector::default();
             self.queue.clear();
+            self.refused_tries = 0;
             self.wait = Duration::ZERO;
+            self.release_key();
             (self.sleep)(DISABLED_PERIOD);
             return;
         }
@@ -223,19 +244,28 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
                 self.queue.len()
             );
             self.queue.clear();
+            self.refused_tries = 0;
         }
 
         let delay = Duration::from_millis(config.delay_ms.min(MAX_DELAY_MS).into());
-        while self.wait.is_zero() {
-            let Some(direction) = self.queue.pop_front() else {
-                break;
+        // A game that reads the keyboard one time in each frame does not see a shorter press.
+        let hold = (delay / 2).min(MAX_HOLD);
+        while self.wait.is_zero() && (self.key_down.is_some() || !self.queue.is_empty()) {
+            self.wait = if self.key_down.is_some() {
+                if self.release_key() {
+                    delay - hold
+                } else {
+                    POLL_PERIOD
+                }
+            } else if self.press_next_key() {
+                hold
+            } else {
+                POLL_PERIOD
             };
-            self.keyboard.tap(direction);
-            self.wait = delay;
         }
 
-        // Wake up when the next key press is due, if that is before the next read.
-        let period = if !self.queue.is_empty() {
+        // Wake up when the next press or release is due, if that is before the next read.
+        let period = if self.key_down.is_some() || !self.queue.is_empty() {
             self.wait.min(POLL_PERIOD)
         } else if buttons.is_none() {
             DISCONNECTED_PERIOD
@@ -244,6 +274,46 @@ impl<J: Joystick, K: Keyboard, S: FnMut(Duration)> Worker<J, K, S> {
         };
         (self.sleep)(period);
         self.wait = self.wait.saturating_sub(period);
+    }
+
+    /// Releases the key that is down. Returns false if the system refused it, and then the key is
+    /// still down.
+    fn release_key(&mut self) -> bool {
+        let Some(direction) = self.key_down else {
+            return true;
+        };
+        let is_sent = self.keyboard.send(direction, KeyAction::Release);
+        if is_sent {
+            self.key_down = None;
+        }
+        is_sent
+    }
+
+    /// Presses the first key of the queue. Returns false if the system refused it. The key stays in
+    /// the queue for the next try, up to `MAX_TRIES`.
+    fn press_next_key(&mut self) -> bool {
+        let Some(&direction) = self.queue.front() else {
+            return false;
+        };
+        let is_sent = self.keyboard.send(direction, KeyAction::Press);
+        if is_sent {
+            self.key_down = Some(direction);
+        } else {
+            self.refused_tries += 1;
+        }
+        if is_sent || self.refused_tries == MAX_TRIES {
+            self.queue.pop_front();
+            if self.refused_tries > 0 {
+                log::warn!(
+                    "Windows refused a weight jacker key press {} times, and the key press was {}. \
+                     If this occurs often, close other programs that send keys.",
+                    self.refused_tries,
+                    if is_sent { "then sent" } else { "dropped" },
+                );
+            }
+            self.refused_tries = 0;
+        }
+        is_sent
     }
 }
 
@@ -273,7 +343,7 @@ pub fn spawn(config: std::sync::Arc<std::sync::Mutex<WeightJackerConfig>>) {
 
 #[cfg(windows)]
 mod windows_input {
-    use super::{Direction, Joystick, Keyboard, is_game_window};
+    use super::{Direction, Joystick, KeyAction, Keyboard, is_game_window};
     use core::mem::size_of;
     use windows::Win32::Media::Multimedia::{
         JOY_RETURNBUTTONS, JOYERR_NOERROR, JOYINFOEX, joyGetPosEx,
@@ -329,27 +399,26 @@ mod windows_input {
             is_game_window(&text(&class, class_length), &text(&title, title_length))
         }
 
-        fn tap(&mut self, direction: Direction) {
-            let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        fn send(&mut self, direction: Direction, action: KeyAction) -> bool {
+            let action_flag = match action {
+                KeyAction::Press => KEYBD_EVENT_FLAGS(0),
+                KeyAction::Release => KEYEVENTF_KEYUP,
+            };
+            let input = INPUT {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: VIRTUAL_KEY(0),
                         wScan: direction.scan_code(),
-                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | flags,
+                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | action_flag,
                         time: 0,
                         dwExtraInfo: 0,
                     },
                 },
             };
-            let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-            // SAFETY: The inputs are plain keyboard events, and `cbsize` is the size of INPUT.
-            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-            if sent == 1 {
-                // Windows accepted only the press. Without the release, the key stays down.
-                // SAFETY: The same as above.
-                unsafe { SendInput(&inputs[1..], size_of::<INPUT>() as i32) };
-            }
+            // SAFETY: The input is a plain keyboard event, and `cbsize` is the size of INPUT.
+            let sent = unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+            sent == 1
         }
     }
 }
@@ -375,7 +444,7 @@ mod tests {
     /// One event that the fake devices record, in order.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Event {
-        Tap(Direction),
+        Key(Direction, KeyAction),
         Sleep(Duration),
     }
 
@@ -397,6 +466,8 @@ mod tests {
     struct FakeKeyboard<'a> {
         events: &'a RefCell<Vec<Event>>,
         focused_checks: usize,
+        /// The number of events that the system refuses before it accepts the others.
+        refusals: usize,
     }
 
     impl Keyboard for FakeKeyboard<'_> {
@@ -406,8 +477,13 @@ mod tests {
             is_focused
         }
 
-        fn tap(&mut self, direction: Direction) {
-            self.events.borrow_mut().push(Event::Tap(direction));
+        fn send(&mut self, direction: Direction, action: KeyAction) -> bool {
+            if self.refusals > 0 {
+                self.refusals -= 1;
+                return false;
+            }
+            self.events.borrow_mut().push(Event::Key(direction, action));
+            true
         }
     }
 
@@ -426,6 +502,7 @@ mod tests {
         let keyboard = FakeKeyboard {
             events: &events,
             focused_checks,
+            refusals: 0,
         };
         let mut worker = Worker::new(joystick, keyboard, |duration| {
             events.borrow_mut().push(Event::Sleep(duration));
@@ -445,6 +522,15 @@ mod tests {
         reads: Vec<Option<u32>>,
         polls: usize,
     ) -> (Vec<Event>, Vec<u32>) {
+        run_with_refusals(config, reads, polls, 0)
+    }
+
+    fn run_with_refusals(
+        config: &WeightJackerConfig,
+        reads: Vec<Option<u32>>,
+        polls: usize,
+        refusals: usize,
+    ) -> (Vec<Event>, Vec<u32>) {
         let events = RefCell::new(Vec::new());
         let joystick = FakeJoystick {
             reads: [vec![Some(0)], reads].concat().into_iter(),
@@ -453,6 +539,7 @@ mod tests {
         let keyboard = FakeKeyboard {
             events: &events,
             focused_checks: usize::MAX,
+            refusals,
         };
         let mut worker = Worker::new(joystick, keyboard, |duration| {
             events.borrow_mut().push(Event::Sleep(duration));
@@ -477,7 +564,8 @@ mod tests {
         events
             .iter()
             .filter_map(|e| match e {
-                Event::Tap(d) => Some((now, *d)),
+                Event::Key(d, KeyAction::Press) => Some((now, *d)),
+                Event::Key(_, KeyAction::Release) => None,
                 Event::Sleep(duration) => {
                     now += *duration;
                     None
@@ -486,13 +574,36 @@ mod tests {
             .collect()
     }
 
+    /// The number of key presses that a game sees if it reads the keyboard one time in each frame.
+    fn presses_seen_by_game(events: &[Event], first_frame: Duration, frame: Duration) -> usize {
+        let mut now = Duration::ZERO;
+        let mut next_frame = first_frame;
+        let mut is_down = false;
+        let mut was_down = false;
+        let mut presses = 0;
+        for event in events {
+            match event {
+                Event::Key(_, action) => is_down = *action == KeyAction::Press,
+                Event::Sleep(duration) => {
+                    now += *duration;
+                    while next_frame < now {
+                        presses += usize::from(is_down && !was_down);
+                        was_down = is_down;
+                        next_frame += frame;
+                    }
+                }
+            }
+        }
+        presses
+    }
+
     fn ms(values: &[u64]) -> Vec<Duration> {
         values.iter().map(|v| Duration::from_millis(*v)).collect()
     }
 
     /// Enough polls to send all key presses of `button_presses` presses with the default delay.
     const fn drain_polls(button_presses: usize) -> usize {
-        button_presses * 5 * 5 + 1
+        button_presses * 5 * 6 + 1
     }
 
     #[test]
@@ -617,7 +728,8 @@ mod tests {
         };
         let (events, _) = run(&config, vec![Some(UP_MASK)], 1);
 
-        let mut expected = vec![Event::Tap(Direction::Up); 5];
+        let tap = [KeyAction::Press, KeyAction::Release].map(|a| Event::Key(Direction::Up, a));
+        let mut expected = tap.repeat(5);
         expected.push(Event::Sleep(POLL_PERIOD));
         assert_eq!(events, expected);
     }
@@ -642,6 +754,91 @@ mod tests {
         configs.extend([enabled(); drain_polls(1)]);
         let events = run_configs(&configs, vec![Some(0), Some(UP_MASK)], usize::MAX);
         assert_eq!(taps(&events), [Direction::Up]);
+        assert_eq!(
+            events[1..3],
+            [
+                Event::Key(Direction::Up, KeyAction::Press),
+                Event::Sleep(POLL_PERIOD)
+            ]
+        );
+        assert_eq!(events[3], Event::Key(Direction::Up, KeyAction::Release));
+    }
+
+    #[test]
+    fn a_game_that_reads_once_per_frame_sees_each_press() {
+        check!()
+            .with_generator((1usize..8, 0u64..20_000, 5_000u64..=25_000))
+            .cloned()
+            .for_each(|(button_presses, first_frame_us, frame_us)| {
+                let reads = [Some(UP_MASK), Some(0)].repeat(button_presses);
+                let (events, _) = run(&enabled(), reads, drain_polls(button_presses));
+                let seen = presses_seen_by_game(
+                    &events,
+                    Duration::from_micros(first_frame_us),
+                    Duration::from_micros(frame_us),
+                );
+                assert_eq!(seen, button_presses * 5);
+            });
+    }
+
+    #[test]
+    fn a_long_delay_does_not_hold_the_key_for_longer() {
+        let config = WeightJackerConfig {
+            presses: 1,
+            delay_ms: 1000,
+            ..enabled()
+        };
+        let (events, _) = run(&config, vec![Some(UP_MASK)], 10);
+        let release = Event::Key(Direction::Up, KeyAction::Release);
+        let held: Duration = events
+            .iter()
+            .take_while(|event| **event != release)
+            .filter_map(|event| match event {
+                Event::Sleep(duration) => Some(*duration),
+                Event::Key(..) => None,
+            })
+            .sum();
+
+        assert!(events.contains(&release));
+        assert_eq!(held, MAX_HOLD);
+    }
+
+    #[test]
+    fn a_refused_key_press_is_sent_again() {
+        let max_tries = MAX_TRIES as usize;
+        for (refusals, presses) in [(0, 5), (1, 5), (max_tries - 1, 5), (max_tries, 4)] {
+            let polls = drain_polls(1) + refusals;
+            let (events, _) = run_with_refusals(&enabled(), vec![Some(UP_MASK)], polls, refusals);
+            assert_eq!(taps(&events).len(), presses, "{refusals} refusals");
+        }
+    }
+
+    #[test]
+    fn a_refused_release_is_sent_again() {
+        let keyboard_events = RefCell::new(Vec::new());
+        let mut worker = Worker::new(
+            FakeJoystick {
+                reads: vec![].into_iter(),
+                joysticks_read: Vec::new(),
+            },
+            FakeKeyboard {
+                events: &keyboard_events,
+                focused_checks: 0,
+                refusals: 1,
+            },
+            |_| (),
+        );
+        worker.key_down = Some(Direction::Down);
+        // The release does not need the focus, and it also occurs when the function is off.
+        worker.poll(&WeightJackerConfig::default());
+        assert_eq!(worker.key_down, Some(Direction::Down));
+        worker.poll(&enabled());
+
+        assert_eq!(worker.key_down, None);
+        assert_eq!(
+            *keyboard_events.borrow(),
+            [Event::Key(Direction::Down, KeyAction::Release)]
+        );
     }
 
     #[test]
@@ -662,8 +859,8 @@ mod tests {
         let configs = [enabled(); drain_polls(1)];
         let reads = vec![Some(0), Some(UP_MASK)];
         assert_eq!(taps(&run_configs(&configs, reads.clone(), 0)), []);
-        // The polls are 10 ms apart, so the game loses the focus 60 ms after the button press.
-        assert_eq!(taps(&run_configs(&configs, reads, 6)), [Direction::Up; 2]);
+        // Each key press takes 6 polls, so the game loses the focus after the second key press.
+        assert_eq!(taps(&run_configs(&configs, reads, 7)), [Direction::Up; 2]);
     }
 
     #[test]
@@ -741,9 +938,9 @@ mod tests {
                     ..enabled()
                 };
                 let reads: Vec<_> = masks.iter().copied().map(Some).collect();
-                // Each key press waits at most delay_ms / 10 + 1 polls.
+                // The press and the release wait for a maximum of delay_ms / 10 + 2 polls.
                 let max_taps = 2 * masks.len() * presses as usize;
-                let polls = masks.len() + max_taps * (delay_ms as usize / 10 + 1) + 1;
+                let polls = masks.len() + max_taps * (delay_ms as usize / 10 + 2) + 1;
                 let (events, _) = run(&config, reads, polls);
 
                 let new_presses = |mask: u32| {
