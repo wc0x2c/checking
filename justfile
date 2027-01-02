@@ -83,7 +83,41 @@ quick-test *args: build
 lint:
     cargo fmt
     cargo clippy --all-targets -- -D warnings
+    cargo clippy -p checking-cli --all-targets --features screenshots -- -D warnings
     cargo clippy --target {{windows_target}} --all-targets -- -D warnings
+
+# Make the images of the README again, in docs/. Look at the changed images before you commit them.
+screenshots: draw-screenshots
+    cp -r {{screenshots_dir}}/. docs/
+
+# Fail if the images in docs/ are not the same as the images that the source gives.
+check-screenshots: draw-screenshots
+    #!/usr/bin/env bash
+    set -euo pipefail
+    hashes() { (cd "$1" && sha256sum overlays/*.png pages/*.png); }
+    if ! diff <(hashes docs) <(hashes {{screenshots_dir}}); then
+        echo "These images in docs/ (<) are not the same as the new ones (>) in {{screenshots_dir}}."
+        echo "Look at the new images. If they are correct, run \`just screenshots\` and commit them."
+        exit 1
+    fi
+    echo "The images in docs/ are correct."
+
+screenshots_dir := justfile_directory() / "target/screenshots"
+
+# The test runs in a container, because the fonts and the renderer of each computer are different.
+[private]
+draw-screenshots:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker build --quiet -f docker/screenshots.Dockerfile -t checking-screenshots:latest docker/ > /dev/null
+    test=$(cargo test -p checking-cli --features screenshots --no-run --message-format=json \
+        | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "checking") | .executable')
+    rm -rf {{screenshots_dir}}
+    mkdir -p {{screenshots_dir}}
+    docker run --rm --network none --user "$(id -u):$(id -g)" --env HOME=/tmp \
+        --env SCREENSHOTS_DIR=/screenshots --volume {{screenshots_dir}}:/screenshots \
+        --volume "$test":/checking-test:ro checking-screenshots:latest \
+        /checking-test --ignored --exact screenshots::draw_readme_images
 
 # Cargo publishes each crate after the crates it needs. Give `--dry-run` to
 # check without upload.

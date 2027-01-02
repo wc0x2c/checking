@@ -11,6 +11,8 @@ mod sender;
 mod telemetry;
 
 use checking_fuel::AppState;
+#[cfg(all(test, feature = "screenshots"))]
+use checking_iracingio::ibt::Recording;
 use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
@@ -94,6 +96,22 @@ impl MainView {
             options,
             pit_now_hold: fuel::PitNowHold::default(),
         }
+    }
+
+    /// Opens the Telemetry page with a recording that is not in a file.
+    #[cfg(all(test, feature = "screenshots"))]
+    pub fn show_recording(
+        &mut self,
+        file_name: &str,
+        recording: Recording,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page = Page::Telemetry;
+        self.telemetry.update(cx, |telemetry, cx| {
+            telemetry.show_recording(file_name, recording, window, cx)
+        });
+        cx.notify();
     }
 }
 

@@ -4,6 +4,8 @@
 //! opens and closes the windows when the user turns them on or off on the Options page (see
 //! `app::sync_overlays`).
 
+use std::time::Instant;
+
 use checking_fuel::AppState;
 use checking_protocol::DriverInfo;
 use gpui::{
@@ -200,11 +202,12 @@ impl Render for OverlayView {
         let model = self.model.read(cx);
         let config = &model.config;
         let locked = config.locked;
+        let now = cx.background_executor().now();
         let content = {
             let state = model.state.lock().unwrap();
             if state.connected {
                 let height = f32::from(window.viewport_size().height);
-                let content = render_content(self.kind, &state, config, height);
+                let content = render_content(self.kind, &state, config, height, now);
                 match self.kind.size() {
                     OverlaySize::FitContent => fit_window_to(content),
                     OverlaySize::FromConfig => content,
@@ -388,6 +391,7 @@ fn render_content(
     state: &AppState,
     config: &OverlayConfig,
     height: f32,
+    now: Instant,
 ) -> AnyElement {
     let extra_liters = config.extra_liters;
     let total_laps = state.get_effective_total_laps();
@@ -427,7 +431,9 @@ fn render_content(
         OverlayKind::Relative => {
             render_relative(state, &config.relative, height).into_any_element()
         }
-        OverlayKind::Pedal => render_pedal(state, config.pedal.history_seconds).into_any_element(),
+        OverlayKind::Pedal => {
+            render_pedal(state, config.pedal.history_seconds, now).into_any_element()
+        }
         OverlayKind::RadarLeft => render_radar(
             analyze_radar(state, config.radar.fallback_car_length_m).0,
             &config.radar,
@@ -941,8 +947,7 @@ fn render_driver_row(
     ))
 }
 
-fn render_pedal(state: &AppState, history_seconds: f32) -> impl IntoElement {
-    let now = std::time::Instant::now();
+fn render_pedal(state: &AppState, history_seconds: f32, now: Instant) -> impl IntoElement {
     // (age in seconds, throttle, brake, clutch) of each sample in the shown time, oldest first.
     let samples: Vec<(f32, f32, f32, f32)> = state
         .input_history

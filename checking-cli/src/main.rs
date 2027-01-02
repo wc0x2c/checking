@@ -22,6 +22,8 @@ mod report;
 /// Synthetic race data for the `strategy` unit tests.
 #[cfg(test)]
 mod scenario;
+#[cfg(all(test, feature = "screenshots"))]
+mod screenshots;
 mod strategy;
 mod ui;
 // Only Windows has the joystick and keyboard backend that starts the worker. The other targets
