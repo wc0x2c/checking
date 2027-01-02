@@ -12,7 +12,8 @@ and a radar of the cars alongside.
 It also has [tools for the Dallara IR18](#dallara-ir18-tools) on ovals: an
 anti-roll bar chart, ride height graphs and weight jacker buttons.
 
-Run it on the Windows computer that runs iRacing.
+Run it on the Windows computer that runs iRacing. The screenshots below show
+simulated data.
 
 ## Installation
 Most people should use the ready-made program:
@@ -42,10 +43,15 @@ The Errors page shows problems with the connection and the settings. The log is
 in `%APPDATA%\checking\checking.log`. On Linux, the app writes its log to the
 terminal, and its settings are in `~/.config/checking/overlay_config.toml`.
 
+## Fuel page
+The chart shows the fuel use of each lap. The timeline shows when to stop for each
+fuel rate, and what happens if you stop at the end of this lap.
+
+![Fuel page with the fuel use chart and the stint timeline](docs/pages/fuel.png)
+
 ## Overlays
 Turn on each overlay on the Options page. Unlock the overlays there to move them.
-Locked overlays show only while the app gets data from iRacing. The screenshots
-show a simulated race.
+Locked overlays show only while the app gets data from iRacing.
 
 | Overlay | Contents | Screenshot |
 |---------|----------|------------|
@@ -70,6 +76,8 @@ while iRacing has the focus.
 
 The Telemetry page reads the `.ibt` files in `Documents\iRacing\telemetry`. To
 record one, push Alt+L in the car. When you leave the car, click Refresh.
+
+![Telemetry page with the ride heights and tire temperatures of a lap](docs/pages/telemetry.png)
 
 ## Crates
 You can use the libraries to read iRacing telemetry in your own tool.
