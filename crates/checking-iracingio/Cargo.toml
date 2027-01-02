@@ -19,8 +19,8 @@ targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 bench = false
 
 [dependencies]
-checking-protocol = { path = "../checking-protocol", version = "0.1.0" }
-checking-fuel = { path = "../checking-fuel", version = "0.1.0" }
+checking-protocol = { path = "../checking-protocol", version = "0.1.1" }
+checking-fuel = { path = "../checking-fuel", version = "0.1.1" }
 anyhow = { workspace = true }
 deku = { workspace = true }
 serde = { version = "1.0", features = ["derive"] }
