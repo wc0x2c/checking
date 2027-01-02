@@ -1270,8 +1270,10 @@ fn paint_lap_fuel_scale(
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
+
     use super::*;
-    use proptest::prelude::*;
+    use crate::testing::floats;
 
     #[test]
     fn grip_resize_keeps_the_mouse_offset() {
@@ -1442,19 +1444,27 @@ mod tests {
         assert_eq!(history_fraction(5.0, 0.0), 1.0);
     }
 
-    proptest! {
-        #[test]
-        fn relative_window_is_a_valid_range(player in 0usize..100, extra in 0usize..100, n in 1usize..20) {
-            let len = player + 1 + extra;
-            let (start, end) = relative_window(player, len, n);
-            prop_assert!(start <= end && end <= len);
-            prop_assert!(start <= player && player < end);
-            prop_assert!(end - start <= n.max(2));
-        }
+    #[test]
+    fn relative_window_is_a_valid_range() {
+        check!()
+            .with_generator((0usize..100, 0usize..100, 1usize..20))
+            .cloned()
+            .for_each(|(player, extra, n)| {
+                let len = player + 1 + extra;
+                let (start, end) = relative_window(player, len, n);
+                assert!(start <= end && end <= len);
+                assert!(start <= player && player < end);
+                assert!(end - start <= n.max(2));
+            });
+    }
 
-        #[test]
-        fn history_fraction_stays_in_range(age in -100f32..100.0, seconds in -10f32..100.0) {
-            prop_assert!((0.0..=1.0).contains(&history_fraction(age, seconds)));
-        }
+    #[test]
+    fn history_fraction_stays_in_range() {
+        check!()
+            .with_generator((floats(-100.0f32, 100.0), floats(-10.0f32, 100.0)))
+            .cloned()
+            .for_each(|(age, seconds)| {
+                assert!((0.0..=1.0).contains(&history_fraction(age, seconds)));
+            });
     }
 }

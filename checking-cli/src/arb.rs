@@ -187,8 +187,9 @@ pub const PRESETS: [ArbPreset; 6] = [
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
+
     use super::*;
-    use proptest::prelude::*;
 
     fn balance(front: i64, rear: i64, neutral: ArbSetting) -> Balance {
         Balance::from_push_steps(ArbSetting::new(front, rear).push_steps(neutral))
@@ -242,15 +243,18 @@ mod tests {
         );
     }
 
-    proptest! {
-        #[test]
-        fn config_round_trips(front in 1i64..=6, rear in 1i64..=6) {
-            let config = ArbConfig {
-                selected: ArbSetting::new(front, rear),
-                neutral: ArbSetting::new(rear, front),
-            };
-            let text = toml::to_string_pretty(&config).unwrap();
-            prop_assert_eq!(toml::from_str::<ArbConfig>(&text).unwrap(), config);
-        }
+    #[test]
+    fn config_round_trips() {
+        check!()
+            .with_generator((1i64..=6, 1i64..=6))
+            .cloned()
+            .for_each(|(front, rear)| {
+                let config = ArbConfig {
+                    selected: ArbSetting::new(front, rear),
+                    neutral: ArbSetting::new(rear, front),
+                };
+                let text = toml::to_string_pretty(&config).unwrap();
+                assert_eq!(toml::from_str::<ArbConfig>(&text).unwrap(), config);
+            });
     }
 }

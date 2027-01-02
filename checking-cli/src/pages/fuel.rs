@@ -749,8 +749,9 @@ fn render_lap_table(state: &AppState, total_laps: i32) -> Div {
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
+
     use super::*;
-    use proptest::prelude::*;
 
     #[test]
     fn stops_text_covers_each_count() {
@@ -897,12 +898,15 @@ mod tests {
         assert_eq!(use_marker(false, false, false), "");
     }
 
-    proptest! {
-        #[test]
-        fn lap_tick_step_gives_at_most_nine_ticks_up_to_800_laps(total in 1i32..800) {
-            let step = lap_tick_step(total);
-            prop_assert!(step >= 1);
-            prop_assert!(total / step <= 8, "{total} / {step}");
-        }
+    #[test]
+    fn lap_tick_step_gives_at_most_nine_ticks_up_to_800_laps() {
+        check!()
+            .with_generator(1i32..800)
+            .cloned()
+            .for_each(|total| {
+                let step = lap_tick_step(total);
+                assert!(step >= 1);
+                assert!(total / step <= 8, "{total} / {step}");
+            });
     }
 }

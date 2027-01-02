@@ -1,4 +1,4 @@
-use checking_protocol::TelemetryFrame;
+use checking_protocol::{DriverInfo, TelemetryFrame};
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -220,6 +220,15 @@ pub fn get_effective_fuel_capacity(base_capacity: f32, fuel_tank_pct: Option<f32
     }
 }
 
+/// The number of laps that the fuel is sufficient for.
+///
+/// The result is a little high, because a tank for exactly 29 laps can give 28.999998 after the
+/// division. Without this, the plan has one stop too many.
+pub fn laps_on_fuel(fuel: f32, fuel_per_lap: f32) -> f32 {
+    const ROUNDING: f32 = 1e-6;
+    fuel / fuel_per_lap * (1.0 + ROUNDING)
+}
+
 /// Simulation result for a fuel strategy.
 #[derive(Debug, Clone)]
 pub struct SimulationResult {
@@ -245,11 +254,11 @@ pub fn simulate_race_strategy(
     let mut pit_details: Vec<(i32, f32)> = Vec::new();
 
     while remaining_laps > 0.0 {
-        let laps_on_current_fuel = fuel / fuel_per_lap;
+        let laps_on_current_fuel = laps_on_fuel(fuel, fuel_per_lap);
 
         if laps_on_current_fuel >= remaining_laps {
             // The car can finish. Calculate the margin.
-            let fuel_at_finish = fuel - (remaining_laps * fuel_per_lap);
+            let fuel_at_finish = (fuel - remaining_laps * fuel_per_lap).max(0.0);
             return SimulationResult {
                 num_stops,
                 fuel_margin: fuel_at_finish,
@@ -260,10 +269,11 @@ pub fn simulate_race_strategy(
 
         // A pit stop is necessary. The car can stop only at the end of a lap.
         // If the fuel does not last to the end of this lap, that is still the first possible stop.
+        // A car on the line is at the start of a lap, so its first stop is one lap later.
         let stop = (position + laps_on_current_fuel)
             .floor()
             .min((total_laps - 1) as f32)
-            .max(position.ceil());
+            .max(position.floor() + 1.0);
         if stop >= total_laps as f32 {
             // This is the last lap, so there is no stop before the finish.
             return SimulationResult {
@@ -280,10 +290,8 @@ pub fn simulate_race_strategy(
 
         // Refuel for the remaining laps, with the tank capacity as the limit.
         let fuel_needed = remaining_laps * fuel_per_lap;
-        if fuel_needed <= fuel_capacity {
-            // Do not divide this fuel by the rate to test if the car can finish. The division can
-            // round to less than `remaining_laps`, and then the result has one stop too many.
-            pit_details.push((pit_lap, fuel_needed));
+        if laps_on_fuel(fuel_capacity, fuel_per_lap) >= remaining_laps {
+            pit_details.push((pit_lap, fuel_needed.min(fuel_capacity)));
             return SimulationResult {
                 num_stops,
                 fuel_margin: 0.0,
@@ -296,7 +304,7 @@ pub fn simulate_race_strategy(
 
         // If the tank is too small for 1 lap, the race cannot be finished. A value that is not a
         // number also stops here, because the car would never get to the finish.
-        let is_sufficient_for_a_lap = fuel >= fuel_per_lap;
+        let is_sufficient_for_a_lap = laps_on_fuel(fuel, fuel_per_lap) >= 1.0;
         if !is_sufficient_for_a_lap {
             return SimulationResult {
                 num_stops,
@@ -315,10 +323,14 @@ pub fn simulate_race_strategy(
     }
 }
 
+fn race_leader(frame: &TelemetryFrame) -> Option<&DriverInfo> {
+    frame.drivers.iter().find(|driver| driver.position == 1)
+}
+
 /// The number of full laps that the leader is in front, from a position in the middle of a lap.
 /// Returns 0 when the frame does not have the leader.
 fn laps_down_in_lap(frame: &TelemetryFrame) -> i32 {
-    let Some(leader) = frame.drivers.iter().find(|driver| driver.position == 1) else {
+    let Some(leader) = race_leader(frame) else {
         return 0;
     };
     let is_behind_on_track = leader.lap_dist_pct < frame.lap_dist_pct;
@@ -423,6 +435,9 @@ pub struct AppState {
     // Times of the last green laps, in seconds.
     green_lap_times: VecDeque<f32>,
 
+    // Times of the last laps of the race leader without a yellow flag, in seconds.
+    leader_lap_times: VecDeque<f32>,
+
     /// The session time at which the time limit ends. `None` if the session has no time limit.
     time_limit_end: Option<f64>,
 }
@@ -470,6 +485,7 @@ impl AppState {
             lap_start_time: 0.0,
             is_refuel_counted: false,
             green_lap_times: VecDeque::with_capacity(LAP_TIME_SAMPLES),
+            leader_lap_times: VecDeque::with_capacity(LAP_TIME_SAMPLES),
             time_limit_end: None,
         }
     }
@@ -613,6 +629,7 @@ impl AppState {
         self.lap_start_time = 0.0;
         self.is_refuel_counted = false;
         self.green_lap_times.clear();
+        self.leader_lap_times.clear();
         self.time_limit_end = None;
         // last_session_num is not reset, so that the next session change can be found.
     }
@@ -686,9 +703,18 @@ impl AppState {
         // iRacing reports no fuel when the player is not in the car.
         let was_out_of_car = self.latest_frame.fuel_level <= 0.0;
         if is_refuel || is_new_start || was_out_of_car || frame.on_pit_road != 0 {
+            // The lap distance can go back to 0 some frames after the lap number changes.
+            let is_before_line = is_new_start
+                && self.lap_coverage == LapCoverage::Full
+                && frame.lap_dist_pct >= 1.0 - MAX_LINE_DISTANCE_PCT;
+            let lap_dist_pct = if is_before_line {
+                0.0
+            } else {
+                frame.lap_dist_pct
+            };
             self.plan_start = PlanStart {
                 fuel_level: frame.fuel_level,
-                lap_position: lap_position(self.current_lap, frame.lap_dist_pct),
+                lap_position: lap_position(self.current_lap, lap_dist_pct),
             };
         }
 
@@ -712,6 +738,8 @@ impl AppState {
             // Update the last known value.
             *last_laps_since_pit = current_laps_since_pit;
         }
+
+        self.record_leader_lap(&frame);
 
         // Learn car lengths at the moment when the player car clears a car that was alongside. This
         // must run before latest_frame is replaced, so that the previous CarLeftRight value is
@@ -890,6 +918,22 @@ impl AppState {
         });
     }
 
+    /// Records the lap time of the race leader when the leader starts a new lap.
+    fn record_leader_lap(&mut self, frame: &TelemetryFrame) {
+        let Some(leader) = race_leader(frame) else {
+            return;
+        };
+        let is_new_lap = race_leader(&self.latest_frame)
+            .is_some_and(|before| before.car_idx == leader.car_idx && before.lap < leader.lap);
+        if is_new_lap && !self.is_yellow_flag && leader.lap_last_time > 0.0 {
+            push_sample(
+                &mut self.leader_lap_times,
+                leader.lap_last_time,
+                LAP_TIME_SAMPLES,
+            );
+        }
+    }
+
     pub fn update_hz(&mut self, frames_in_last_second: u64) {
         self.current_hz = frames_in_last_second;
     }
@@ -1051,28 +1095,75 @@ impl AppState {
             return self.current_lap;
         }
 
-        let leader_laps = if has_lap_limit {
+        let total_laps = if has_lap_limit {
+            let laps_in_distance = frame.session_laps_total - self.laps_down;
             // Before the start, the clock is possibly not the clock of the race.
             let laps_in_time = if frame.session_state >= SESSION_STATE_RACING {
-                self.leader_laps_from_time()
+                self.laps_from_time()
             } else {
                 None
             };
-            laps_in_time.map_or(frame.session_laps_total, |laps| {
-                laps.min(frame.session_laps_total)
-            })
+            laps_in_time.map_or(laps_in_distance, |laps| laps.min(laps_in_distance))
         } else if (1..NO_LAP_LIMIT).contains(&frame.session_laps_remain_ex) {
-            frame.leader_lap + frame.session_laps_remain_ex
+            frame.leader_lap + frame.session_laps_remain_ex - self.laps_down
         } else {
-            self.leader_laps_from_time()
-                .unwrap_or(frame.leader_lap.max(10) + 20)
-        };
-        let total_laps = (leader_laps - self.laps_down).clamp(0, NO_LAP_LIMIT);
+            self.laps_from_time()
+                .unwrap_or(frame.leader_lap.max(10) + 20 - self.laps_down)
+        }
+        .clamp(0, NO_LAP_LIMIT);
         if frame.session_flags & CHECKERED_FLAG != 0 {
             total_laps.min(self.current_lap)
         } else {
             total_laps
         }
+    }
+
+    /// Estimates the laps that the player car drives in a timed session. Returns `None` when the
+    /// session has no time limit or when there is no lap time.
+    ///
+    /// The player finishes the lap that they are on when the leader finishes.
+    fn laps_from_time(&self) -> Option<i32> {
+        let frame = &self.latest_frame;
+        let leader_laps = self.leader_laps_from_time()?;
+        let leader = race_leader(frame).filter(|leader| {
+            leader.car_idx != frame.player_car_idx
+                && leader.lap == frame.leader_lap.max(self.current_lap)
+        });
+        let (Some(leader), Some(lap_time)) = (leader, self.lap_time_estimate()) else {
+            return Some(leader_laps - self.laps_down);
+        };
+
+        let leader_position = f64::from(leader.lap - 1) + f64::from(leader.lap_dist_pct);
+        let time_to_finish =
+            (f64::from(leader_laps) - leader_position) * self.leader_lap_time(leader, lap_time);
+        let laps_at_finish = f64::from(self.lap_progress()) + time_to_finish / lap_time;
+        let full_laps = (laps_at_finish.ceil() as i32 - 1).max(0);
+        Some(self.current_lap.saturating_add(full_laps))
+    }
+
+    /// Estimates the time of a lap of the leader in seconds, from the lap time of the player if the
+    /// leader has no recorded laps.
+    fn leader_lap_time(&self, leader: &DriverInfo, player_lap_time: f64) -> f64 {
+        median(&self.leader_lap_times).map_or_else(
+            || {
+                let class_ratio = self
+                    .player_class_lap_time()
+                    .filter(|_| leader.class_est_lap_time > 0.0)
+                    .map_or(1.0, |seconds| leader.class_est_lap_time / seconds);
+                player_lap_time * f64::from(class_ratio)
+            },
+            f64::from,
+        )
+    }
+
+    fn player_class_lap_time(&self) -> Option<f32> {
+        let frame = &self.latest_frame;
+        frame
+            .drivers
+            .iter()
+            .find(|driver| driver.car_idx == frame.player_car_idx)
+            .map(|player| player.class_est_lap_time)
+            .filter(|seconds| *seconds > 0.0)
     }
 
     /// Estimates the laps of the leader in a timed session. Returns `None` when the session has no
@@ -1097,13 +1188,16 @@ impl AppState {
             return None;
         }
 
+        let player_lap_time = self.lap_time_estimate()?;
+        let leader = race_leader(frame).filter(|leader| leader.lap == leader_lap);
         // Without the position of the leader, use the middle of the lap.
-        let leader_progress = frame
-            .drivers
-            .iter()
-            .find(|driver| driver.position == 1 && driver.lap == leader_lap)
-            .map_or(0.5, |leader| f64::from(leader.lap_dist_pct));
-        let laps_in_time = time_remain / self.lap_time_estimate()?;
+        let leader_progress = leader.map_or(0.5, |leader| f64::from(leader.lap_dist_pct));
+        let leader_lap_time = leader
+            .filter(|leader| leader.car_idx != frame.player_car_idx)
+            .map_or(player_lap_time, |leader| {
+                self.leader_lap_time(leader, player_lap_time)
+            });
+        let laps_in_time = time_remain / leader_lap_time;
         // The leader finishes the lap in which the time ends.
         Some(leader_lap.saturating_add((leader_progress + laps_in_time) as i32))
     }
@@ -1111,20 +1205,12 @@ impl AppState {
     /// Estimates the time of a green lap in seconds.
     fn lap_time_estimate(&self) -> Option<f64> {
         let frame = &self.latest_frame;
-        let class_lap_time = || {
-            frame
-                .drivers
-                .iter()
-                .find(|driver| driver.car_idx == frame.player_car_idx)
-                .map(|player| player.class_est_lap_time)
-                .filter(|seconds| *seconds > 0.0)
-        };
         let session_average = || {
             (self.current_lap >= 2 && frame.session_time > 0.0)
                 .then(|| frame.session_time / f64::from(self.current_lap))
         };
         median(&self.green_lap_times)
-            .or_else(class_lap_time)
+            .or_else(|| self.player_class_lap_time())
             .map(f64::from)
             .or_else(session_average)
     }
@@ -1333,8 +1419,9 @@ impl Default for AppState {
 
 #[cfg(test)]
 mod tests {
+    use bolero::{check, generator::*};
+
     use super::*;
-    use checking_protocol::DriverInfo;
 
     #[test]
     fn test_lap_count_calculations() {
@@ -3478,10 +3565,20 @@ mod tests {
     }
 
     #[test]
+    fn a_car_on_the_line_stops_at_the_end_of_the_lap() {
+        let result = simulate_race_strategy(1.0, 48.0, 50, 2.0, 60.0);
+        assert_eq!(result.pit_details, [(49, 2.0)]);
+
+        let last_lap = simulate_race_strategy(1.0, 49.0, 50, 2.0, 60.0);
+        assert!(!last_lap.can_finish);
+        assert_eq!(last_lap.pit_details, []);
+    }
+
+    #[test]
     fn a_tank_for_less_than_one_lap_cannot_finish() {
         let result = simulate_race_strategy(1.0, 0.0, 10, 2.0, 1.5);
 
-        assert_eq!(result.pit_details, [(0, 1.5)]);
+        assert_eq!(result.pit_details, [(1, 1.5)]);
         assert!(!result.can_finish);
     }
 
@@ -3711,6 +3808,23 @@ mod tests {
             lap_position: 2.75,
         };
         assert_eq!(car.state.plan_start, after_swap);
+    }
+
+    #[test]
+    fn the_plan_starts_at_the_line_if_the_lap_number_changes_first() {
+        let mut car = Car::at_lap_1(50.0);
+        car.send(|frame| frame.lap_dist_pct = 0.99);
+        car.send(|frame| {
+            frame.lap_current = 2;
+            frame.fuel_level = 48.0;
+        });
+        car.send(|frame| frame.lap_dist_pct = 0.01);
+
+        let expected = PlanStart {
+            fuel_level: 48.0,
+            lap_position: 1.0,
+        };
+        assert_eq!(car.state.plan_start, expected);
     }
 
     #[test]
@@ -3969,6 +4083,91 @@ mod tests {
     }
 
     #[test]
+    fn a_timed_race_ends_when_the_leader_finishes() {
+        const LEADER_START: f64 = 0.3;
+
+        check!()
+            .with_generator((60u32..120, 1000u32..1100, 0u32..300, 900u32..3600))
+            .cloned()
+            .for_each(
+                |(leader_lap_time, pace_permille, start_permille, seconds)| {
+                    let leader_lap_time = f64::from(leader_lap_time);
+                    let lap_time = leader_lap_time * f64::from(pace_permille) / 1000.0;
+                    let start = f64::from(start_permille) / 1000.0;
+                    let seconds = f64::from(seconds);
+                    let leader_at = |time: f64| LEADER_START + time / leader_lap_time;
+                    let player_at = |time: f64| start + time / lap_time;
+
+                    let leader_finish = leader_at(seconds).floor() + 1.0;
+                    let finish_time = (leader_finish - LEADER_START) * leader_lap_time;
+                    let player_finish = player_at(finish_time);
+                    // Near the line, a rounding error can change the result.
+                    if (player_finish - player_finish.round()).abs() < 0.01
+                        || (leader_at(seconds) - leader_at(seconds).round()).abs() < 0.01
+                    {
+                        return;
+                    }
+                    let expected = player_finish as i32 + 1;
+
+                    let frame_at = |position: f64| {
+                        let time = (position - start) * lap_time;
+                        let leader_position = leader_at(time);
+                        let mut leader = DriverInfo::new(0, "", "", "", 0).with_track_position(
+                            1,
+                            leader_position as i32 + 1,
+                            leader_position.fract() as f32,
+                        );
+                        leader.lap_last_time = leader_lap_time as f32;
+                        TelemetryFrame {
+                            lap_current: position as i32 + 1,
+                            leader_lap: leader.lap,
+                            lap_dist_pct: position.fract() as f32,
+                            fuel_level: 100.0 - position as f32,
+                            session_time: 100.0 + time,
+                            player_car_idx: 1,
+                            drivers: vec![leader],
+                            ..timed_race(1, seconds - time)
+                        }
+                    };
+                    let mut car = Car::new(frame_at(start));
+                    // Each lap has a frame at the line and a frame in the middle.
+                    for half_lap in 1.. {
+                        let position = f64::from(half_lap) / 2.0;
+                        if (position - start) * lap_time >= seconds {
+                            break;
+                        }
+                        if position < start {
+                            continue;
+                        }
+                        car.send(|frame| *frame = frame_at(position));
+                        if position >= 3.0 {
+                            let total_laps = car.state.get_effective_total_laps();
+                            assert_eq!(total_laps, expected, "at position {position}");
+                        }
+                    }
+                },
+            );
+    }
+
+    #[test]
+    fn a_faster_class_of_the_leader_gives_fewer_laps() {
+        let mut leader = DriverInfo::new(0, "", "", "", 0).with_track_position(1, 1, 0.5);
+        leader.class_est_lap_time = 80.0;
+        let mut player = DriverInfo::new(1, "", "", "", 0).with_track_position(2, 1, 0.25);
+        player.class_est_lap_time = 100.0;
+        let car = Car::new(TelemetryFrame {
+            lap_current: 1,
+            lap_dist_pct: 0.25,
+            player_car_idx: 1,
+            drivers: vec![leader, player],
+            ..timed_race(1, 1010.0)
+        });
+
+        // The leader finishes lap 14 after 1080 s. The player is then at 11.05 laps.
+        assert_eq!(car.state.get_effective_total_laps(), 12);
+    }
+
+    #[test]
     fn a_session_without_a_time_limit_has_no_estimate() {
         const ONE_WEEK: f64 = 604_800.0;
         let car = Car::new(timed_race(10, ONE_WEEK));
@@ -4095,5 +4294,110 @@ mod tests {
     fn a_position_outside_the_lap_is_at_its_end() {
         assert_eq!(race_50(5, -1.0, 10.0).get_current_lap_fractional(), 4.0);
         assert_eq!(race_50(5, 1.2, 10.0).get_current_lap_fractional(), 5.0);
+    }
+
+    /// The stop laps of a car that drives lap by lap and refuels only when the next lap needs it.
+    /// Returns `None` if the car cannot finish.
+    fn stops_lap_by_lap(
+        fuel_level: f32,
+        current_lap: i32,
+        lap_dist_pct: f32,
+        total_laps: i32,
+        rate: f64,
+        capacity: f32,
+    ) -> Option<Vec<i32>> {
+        let mut fuel = f64::from(fuel_level) - (1.0 - f64::from(lap_dist_pct)) * rate;
+        let mut stops = Vec::new();
+        for lap in current_lap..total_laps {
+            if fuel < rate {
+                fuel = f64::from(capacity);
+                stops.push(lap);
+            }
+            fuel -= rate;
+            if fuel < 0.0 {
+                return None;
+            }
+        }
+        (fuel >= 0.0).then_some(stops)
+    }
+
+    #[test]
+    fn a_tank_for_exact_laps_has_no_extra_stop() {
+        check!()
+            .with_generator((1i32..60, 5.0f32..120.0, 1i32..4))
+            .cloned()
+            .for_each(|(laps_per_tank, capacity, tanks)| {
+                let rate = capacity / laps_per_tank as f32;
+                let total_laps = 1 + laps_per_tank * tanks;
+                let result = simulate_race_strategy(0.0, 0.5, total_laps, rate, capacity);
+
+                assert!(result.can_finish);
+                assert_eq!(result.num_stops, tanks);
+            });
+    }
+
+    #[test]
+    fn the_simulation_agrees_with_a_drive_lap_by_lap() {
+        check!()
+            .with_generator((
+                1i32..200,
+                0i32..200,
+                one_of((
+                    0.0f32..0.999,
+                    (0..1000u16).map_gen(|permille| f32::from(permille) / 1000.0),
+                )),
+                (0..=1000u16).map_gen(|permille| f32::from(permille) / 1000.0),
+                2.0f32..120.0,
+                0.5f32..8.0,
+            ))
+            .cloned()
+            .for_each(
+                |(current_lap, laps_after, lap_dist_pct, fuel_fraction, capacity, rate)| {
+                    let fuel_level = fuel_fraction * capacity;
+                    let total_laps = current_lap + laps_after;
+                    let model = |rate: f64| {
+                        stops_lap_by_lap(
+                            fuel_level,
+                            current_lap,
+                            lap_dist_pct,
+                            total_laps,
+                            rate,
+                            capacity,
+                        )
+                    };
+                    let expected = model(f64::from(rate));
+                    // Near the edge of a step, a rounding error can change the result.
+                    if expected != model(f64::from(rate) * 1.0001) {
+                        return;
+                    }
+                    if expected != model(f64::from(rate) * 0.9999) {
+                        return;
+                    }
+
+                    let position = lap_position(current_lap, lap_dist_pct);
+                    let result =
+                        simulate_race_strategy(fuel_level, position, total_laps, rate, capacity);
+                    let stops: Vec<i32> = result.pit_details.iter().map(|(lap, _)| *lap).collect();
+                    assert_eq!(result.num_stops as usize, stops.len());
+                    assert!(
+                        result
+                            .pit_details
+                            .iter()
+                            .all(|(_, fill)| (0.0..=capacity).contains(fill))
+                    );
+                    assert_eq!(result.can_finish.then_some(stops), expected.clone());
+
+                    let mut state = AppState::new();
+                    state.current_lap = current_lap;
+                    state.latest_frame.session_laps_total = total_laps;
+                    state.latest_frame.lap_dist_pct = lap_dist_pct;
+                    state.latest_frame.fuel_level = fuel_level;
+                    if let Some(stops) = expected {
+                        let (pit_lap, fill) = state.calculate_pit_strategy(rate, capacity, 0.0);
+                        assert_eq!(pit_lap, stops.first().copied().unwrap_or(0));
+                        assert!((0.0..=capacity).contains(&fill));
+                    }
+                },
+            );
     }
 }

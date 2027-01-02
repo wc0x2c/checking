@@ -177,11 +177,10 @@ pub fn analyze_lap_fuel(
 
 #[cfg(test)]
 mod tests {
+    use bolero::{check, generator::*};
+
     use super::*;
-    // An explicit import wins over the glob of the proptest prelude, which has a trait of the same
-    // name.
-    use super::Strategy;
-    use proptest::prelude::*;
+    use crate::testing::floats;
 
     fn snapshot(lap_number: i32, fuel_used: f32, rates: LapRates) -> LapSnapshot {
         let [low, avg, push, max] = rates;
@@ -354,48 +353,58 @@ mod tests {
         }
     }
 
-    fn rate() -> impl proptest::strategy::Strategy<Value = Option<f32>> {
-        proptest::option::of(0.5f32..6.0)
+    fn rate() -> impl ValueGenerator<Output = Option<f32>> {
+        one_of((constant(None), floats(0.5f32, 6.0).map_gen(Some)))
     }
 
-    proptest! {
-        /// The scale holds all values of the view, and its ends are the lowest and the highest
-        /// value.
-        #[test]
-        fn the_scale_fits_the_values(
-            fuel in 0.5f32..6.0,
-            rates in [rate(), rate(), rate(), rate()],
-            strategy_laps in proptest::collection::vec(0.5f32..6.0, 0..20),
-        ) {
-            let view = analyze_lap_fuel(&[snapshot(1, fuel, rates)], &strategy_laps).unwrap();
+    /// The scale holds all values of the view, and its ends are the lowest and the highest
+    /// value.
+    #[test]
+    fn the_scale_fits_the_values() {
+        check!()
+            .with_generator((
+                floats(0.5f32, 6.0),
+                [rate(), rate(), rate(), rate()],
+                produce::<Vec<f32>>()
+                    .with()
+                    .len(0usize..20)
+                    .values(floats(0.5f32, 6.0)),
+            ))
+            .cloned()
+            .for_each(|(fuel, rates, strategy_laps)| {
+                let view = analyze_lap_fuel(&[snapshot(1, fuel, rates)], &strategy_laps).unwrap();
 
-            let values: Vec<f32> = core::iter::once(view.last_lap.fuel_used)
-                .chain(view.rates.iter().flatten().copied())
-                .chain(view.strategy_laps.iter().map(|l| l.fuel_used))
-                .collect();
-            for value in &values {
-                prop_assert!(view.scale.min <= *value && *value <= view.scale.max, "{value} {:?}", view.scale);
-            }
-            prop_assert!(values.contains(&view.scale.min));
-            prop_assert!(values.contains(&view.scale.max));
-        }
+                let values: Vec<f32> = core::iter::once(view.last_lap.fuel_used)
+                    .chain(view.rates.iter().flatten().copied())
+                    .chain(view.strategy_laps.iter().map(|l| l.fuel_used))
+                    .collect();
+                for value in &values {
+                    assert!(
+                        view.scale.min <= *value && *value <= view.scale.max,
+                        "{value} {:?}",
+                        view.scale
+                    );
+                }
+                assert!(values.contains(&view.scale.min));
+                assert!(values.contains(&view.scale.max));
+            });
+    }
 
-        /// The nearest strategy has no rate farther away than any other rate.
-        #[test]
-        fn nearest_strategy_is_the_nearest(
-            fuel in 0.5f32..6.0,
-            rates in [rate(), rate(), rate(), rate()],
-        ) {
-            match nearest_strategy(fuel, &rates) {
-                None => prop_assert!(rates.iter().all(Option::is_none)),
+    /// The nearest strategy has no rate farther away than any other rate.
+    #[test]
+    fn nearest_strategy_is_the_nearest() {
+        check!()
+            .with_generator((floats(0.5f32, 6.0), [rate(), rate(), rate(), rate()]))
+            .cloned()
+            .for_each(|(fuel, rates)| match nearest_strategy(fuel, &rates) {
+                None => assert!(rates.iter().all(Option::is_none)),
                 Some(found) => {
                     let index = Strategy::ALL.iter().position(|s| *s == found).unwrap();
                     let best = (rates[index].unwrap() - fuel).abs();
                     for rate in rates.iter().flatten() {
-                        prop_assert!(best <= (rate - fuel).abs());
+                        assert!(best <= (rate - fuel).abs());
                     }
                 }
-            }
-        }
+            });
     }
 }

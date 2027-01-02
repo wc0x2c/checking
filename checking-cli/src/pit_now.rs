@@ -1,6 +1,6 @@
 //! The PIT NOW plan: what occurs if the car stops at the end of the current lap.
 
-use checking_fuel::AppState;
+use checking_fuel::{AppState, laps_on_fuel};
 
 use crate::strategy::{MIN_RATE, Rates, drivable_rate};
 
@@ -36,7 +36,7 @@ impl PitNow {
             .filter(|laps| *laps > 0)?;
 
         let usable = capacity - extra_liters;
-        let laps_per_tank = (usable / rate) as u32;
+        let laps_per_tank = laps_on_fuel(usable, rate) as u32;
         if laps_per_tank == 0 {
             return None;
         }
@@ -94,14 +94,14 @@ pub enum StopNeed {
 
 #[cfg(test)]
 mod tests {
+    use bolero::check;
     use checking_fuel::PlanStart;
-    use proptest::prelude::*;
 
     use super::*;
     use crate::scenario::Scenario;
     use crate::strategy::simulate_plan;
+    use crate::testing::floats;
 
-    /// With the reserve of 2.5 L and the rate of 2.5 L/lap, a full tank is sufficient for 20 laps.
     const CAPACITY: f32 = 52.5;
     const RESERVE: f32 = 2.5;
     const RATES: Rates = Rates {
@@ -256,73 +256,100 @@ mod tests {
         }
     }
 
-    proptest! {
-        #[test]
-        fn the_plan_is_feasible(
-            total_laps in 13..300,
-            lap_dist_pct in 0.0f32..1.0,
-            fuel_fraction in 0.0f32..=1.0,
-            capacity in 20.0f32..120.0,
-            reserve in 0.0f32..5.0,
-            rate in 0.5f32..8.0,
-            push_ratio in 0.9f32..1.5,
-        ) {
-            let mut state = mid_lap_12(total_laps, fuel_fraction * capacity);
-            state.latest_frame.lap_dist_pct = lap_dist_pct;
-            let rates = Rates {
-                low: Some(rate * 0.8),
-                avg: Some(rate),
-                push: Some(rate * push_ratio),
-                max: None,
-            };
-            let plan = PitNow::new(&state, &rates, capacity, reserve).unwrap();
-            let fuel_at_stop =
-                (state.latest_frame.fuel_level - rate * (1.0 - lap_dist_pct)).max(0.0);
-            let usable = (capacity - reserve) * 1.00001;
-            let stint_ends = || plan.pit_laps.iter().skip(1).copied().chain([total_laps]);
+    #[test]
+    fn a_tank_for_exact_laps_has_no_extra_stop() {
+        check!()
+            .with_generator((1i32..60, floats(5.0f32, 120.0), 1i32..4))
+            .cloned()
+            .for_each(|(laps_per_tank, capacity, tanks)| {
+                let rates = Rates {
+                    avg: Some(capacity / laps_per_tank as f32),
+                    ..RATES
+                };
+                let state = mid_lap_12(12 + laps_per_tank * tanks, 0.0);
+                let plan = PitNow::new(&state, &rates, capacity, 0.0).unwrap();
 
-            // Each stint has at least one lap, and it fits in the usable tank.
-            prop_assert_eq!(plan.pit_laps[0], 12);
-            for (start, end) in plan.pit_laps.iter().zip(stint_ends()) {
-                prop_assert!(*start < end);
-                prop_assert!((end - start) as f32 * plan.burn_target <= usable);
-            }
+                assert_eq!(plan.pit_laps.len() as i32, tanks);
+            });
+    }
 
-            // The first fill fits in the tank, and it is sufficient for the first stint.
-            let filled = fuel_at_stop + plan.fuel_to_add;
-            let first_stint = stint_ends().next().unwrap() - 12;
-            prop_assert!(filled <= capacity * 1.00001);
-            prop_assert!(filled * 1.00001 >= first_stint as f32 * rate + reserve);
-            let burn_to_flag = (total_laps - 12) as f32 * plan.burn_target + reserve;
-            prop_assert!(filled * 1.00001 >= burn_to_flag.min(capacity));
+    #[test]
+    fn the_plan_is_feasible() {
+        check!()
+            .with_generator((
+                13i32..300,
+                floats(0.0f32, 1.0),
+                floats(0.0f32, 1.0),
+                floats(20.0f32, 120.0),
+                floats(0.0f32, 5.0),
+                floats(0.5f32, 8.0),
+                floats(0.9f32, 1.5),
+            ))
+            .cloned()
+            .for_each(
+                |(total_laps, lap_dist_pct, fuel_fraction, capacity, reserve, rate, push_ratio)| {
+                    let mut state = mid_lap_12(total_laps, fuel_fraction * capacity);
+                    state.latest_frame.lap_dist_pct = lap_dist_pct;
+                    let rates = Rates {
+                        low: Some(rate * 0.8),
+                        avg: Some(rate),
+                        push: Some(rate * push_ratio),
+                        max: None,
+                    };
+                    let plan = PitNow::new(&state, &rates, capacity, reserve).unwrap();
+                    let fuel_at_stop =
+                        (state.latest_frame.fuel_level - rate * (1.0 - lap_dist_pct)).max(0.0);
+                    let usable = (capacity - reserve) * 1.00001;
+                    let stint_ends = || plan.pit_laps.iter().skip(1).copied().chain([total_laps]);
 
-            // The targets get to the flag with the stops that they promise.
-            let stops = plan.pit_laps.len() as i32;
-            let laps_after = total_laps - 12;
-            let stops_at = |rate: f32| (laps_after as f32 / (usable / rate).floor()).ceil() as i32;
-            prop_assert!(plan.burn_target >= rate);
-            prop_assert!(stops_at(plan.burn_target) <= stops);
-            if let Some(save_target) = plan.save_target {
-                prop_assert!(save_target < rate);
-                prop_assert!(stops_at(save_target) < stops);
-            }
+                    // Each stint has at least one lap, and it fits in the usable tank.
+                    assert_eq!(plan.pit_laps[0], 12);
+                    for (start, end) in plan.pit_laps.iter().zip(stint_ends()) {
+                        assert!(*start < end);
+                        assert!((end - start) as f32 * plan.burn_target <= usable);
+                    }
 
-            // The other views agree with the need.
-            let (last_stop, _) = state.calculate_pit_strategy(rate, capacity, reserve);
-            state.plan_start = PlanStart {
-                fuel_level: state.latest_frame.fuel_level,
-                lap_position: state.get_current_lap_fractional(),
-            };
-            let is_needed = plan.need != StopNeed::NotNeeded;
-            prop_assert_eq!(last_stop > 0, is_needed);
-            prop_assert_eq!(simulate_plan(&state, rate, capacity, reserve).num_stops > 0, is_needed);
+                    // The first fill fits in the tank, and it is sufficient for the first stint.
+                    let filled = fuel_at_stop + plan.fuel_to_add;
+                    let first_stint = stint_ends().next().unwrap() - 12;
+                    assert!(filled <= capacity * 1.00001);
+                    assert!(filled * 1.00001 >= first_stint as f32 * rate + reserve);
+                    let burn_to_flag = (total_laps - 12) as f32 * plan.burn_target + reserve;
+                    assert!(filled * 1.00001 >= burn_to_flag.min(capacity));
 
-            // Try each lap that the fuel in the car can get to.
-            let laps_per_tank = ((capacity - reserve) / rate).floor() as i32;
-            let first_better_lap = (13..total_laps)
-                .take_while(|lap| (lap - 12) as f32 * rate + reserve <= fuel_at_stop)
-                .find(|lap| (total_laps - lap - 1) / laps_per_tank + 1 < stops);
-            prop_assert_eq!(plan.wait_until_lap, first_better_lap);
-        }
+                    // The targets get to the flag with the stops that they promise.
+                    let stops = plan.pit_laps.len() as i32;
+                    let laps_after = total_laps - 12;
+                    let stops_at = |rate: f32| {
+                        (laps_after as f32 / laps_on_fuel(usable, rate).floor()).ceil() as i32
+                    };
+                    assert!(plan.burn_target >= rate);
+                    assert!(stops_at(plan.burn_target) <= stops);
+                    if let Some(save_target) = plan.save_target {
+                        assert!(save_target < rate);
+                        assert!(stops_at(save_target) < stops);
+                    }
+
+                    // The other views agree with the need.
+                    let (last_stop, _) = state.calculate_pit_strategy(rate, capacity, reserve);
+                    state.plan_start = PlanStart {
+                        fuel_level: state.latest_frame.fuel_level,
+                        lap_position: state.get_current_lap_fractional(),
+                    };
+                    let is_needed = plan.need != StopNeed::NotNeeded;
+                    assert_eq!(last_stop > 0, is_needed);
+                    assert_eq!(
+                        simulate_plan(&state, rate, capacity, reserve).num_stops > 0,
+                        is_needed
+                    );
+
+                    // Try each lap that the fuel in the car can get to.
+                    let laps_per_tank = laps_on_fuel(capacity - reserve, rate) as i32;
+                    let first_better_lap = (13..total_laps)
+                        .take_while(|lap| (lap - 12) as f32 * rate + reserve <= fuel_at_stop)
+                        .find(|lap| (total_laps - lap - 1) / laps_per_tank + 1 < stops);
+                    assert_eq!(plan.wait_until_lap, first_better_lap);
+                },
+            );
     }
 }
