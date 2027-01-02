@@ -694,9 +694,18 @@ impl AppState {
         // iRacing reports no fuel when the player is not in the car.
         let was_out_of_car = self.latest_frame.fuel_level <= 0.0;
         if is_refuel || is_new_start || was_out_of_car || frame.on_pit_road != 0 {
+            // The lap distance can go back to 0 some frames after the lap number changes.
+            let is_before_line = is_new_start
+                && self.lap_coverage == LapCoverage::Full
+                && frame.lap_dist_pct >= 1.0 - MAX_LINE_DISTANCE_PCT;
+            let lap_dist_pct = if is_before_line {
+                0.0
+            } else {
+                frame.lap_dist_pct
+            };
             self.plan_start = PlanStart {
                 fuel_level: frame.fuel_level,
-                lap_position: lap_position(self.current_lap, frame.lap_dist_pct),
+                lap_position: lap_position(self.current_lap, lap_dist_pct),
             };
         }
 
@@ -3731,6 +3740,23 @@ mod tests {
             lap_position: 2.75,
         };
         assert_eq!(car.state.plan_start, after_swap);
+    }
+
+    #[test]
+    fn the_plan_starts_at_the_line_if_the_lap_number_changes_first() {
+        let mut car = Car::at_lap_1(50.0);
+        car.send(|frame| frame.lap_dist_pct = 0.99);
+        car.send(|frame| {
+            frame.lap_current = 2;
+            frame.fuel_level = 48.0;
+        });
+        car.send(|frame| frame.lap_dist_pct = 0.01);
+
+        let expected = PlanStart {
+            fuel_level: 48.0,
+            lap_position: 1.0,
+        };
+        assert_eq!(car.state.plan_start, expected);
     }
 
     #[test]
