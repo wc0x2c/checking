@@ -1,3 +1,6 @@
+# The About page shows this commit. `-dirty` means that the build has changes without a commit.
+export CHECKING_COMMIT := `git describe --always --dirty --exclude '*' 2>/dev/null || true`
+
 # Run `just cross-image` one time before the first build.
 windows profile="release": gpui-shaders
     GPUI_SHADERS_DIR={{shaders_dir}} \

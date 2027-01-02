@@ -20,4 +20,5 @@ First public release.
 - Telemetry page with the ride heights and the tire temperatures from `.ibt` recordings.
 - Weight jacker buttons that move the weight jacker many steps.
 - Helmet icon for the Windows program.
+- About page with the version and the commit of the build.
 - Telemetry over TCP, so that the app can run on a second computer.
