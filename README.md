@@ -44,16 +44,17 @@ terminal, and its settings are in `~/.config/checking/overlay_config.toml`.
 
 ## Overlays
 Turn on each overlay on the Options page. Unlock the overlays there to move them.
-Locked overlays show only while the app gets data from iRacing.
+Locked overlays show only while the app gets data from iRacing. The screenshots
+show a simulated race.
 
-| Overlay | Contents |
-|---------|----------|
-| Laps Remaining | Laps to the end of the race |
-| Fuel to Add | Fuel that the pit menu adds, and the fuel that each strategy needs |
-| AVG, PUSH, LOW and MAX Laps Left | Laps on the current fuel, and the spare or missing fuel at the finish. Each strategy has its own overlay. |
-| Relative Standings | Time gaps to the cars near you on the track, with a minimap |
-| Pedal Inputs | Graph of the throttle, brake and clutch for the last 20 seconds. You can change the time. |
-| Radar Left and Radar Right | Position of a car that is alongside |
+| Overlay | Contents | Screenshot |
+|---------|----------|------------|
+| Laps Remaining | Laps to the end of the race | ![Laps Remaining overlay](docs/overlays/laps-remaining.png) |
+| Fuel to Add | Fuel that the pit menu adds, and the fuel that each strategy needs | ![Fuel to Add overlay](docs/overlays/fuel-to-add.png) |
+| AVG, PUSH, LOW and MAX Laps Left | Laps on the current fuel, and the spare or missing fuel at the finish. Each strategy has its own overlay. | ![AVG, PUSH, LOW and MAX Laps Left overlay](docs/overlays/laps-left.png) |
+| Relative Standings | Time gaps to the cars near you on the track, with a minimap | ![Relative Standings overlay](docs/overlays/relative.png) |
+| Pedal Inputs | Graph of the throttle, brake and clutch for the last 20 seconds. You can change the time. | ![Pedal Inputs overlay](docs/overlays/pedal-inputs.png) |
+| Radar Left and Radar Right | Position of a car that is alongside | ![Radar Left and Radar Right overlay](docs/overlays/radar.png) |
 
 ## Dallara IR18 tools
 These tools are made for the Dallara IR18 on ovals.
