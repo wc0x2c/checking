@@ -46,8 +46,8 @@ pub struct StrategyOutcome {
 /// the caution if it occurs".
 #[derive(Debug, Clone, PartialEq)]
 pub struct PitWindow {
-    /// First useful lap for the stop. A refuel before this lap wastes tank capacity, because the
-    /// tank cannot hold enough fuel to get to the end.
+    /// First useful lap for the stop. A refuel before this lap adds one more stop, because the tank
+    /// cannot hold enough fuel.
     pub earliest_lap: i32,
     /// Last lap on which a stop is possible. After this lap, the fuel runs out.
     pub latest_lap: i32,
@@ -260,10 +260,8 @@ pub(crate) fn drivable_rate(reference: f32, push: Option<f32>) -> f32 {
 /// The lap range for one stop.
 ///
 /// Latest: the last lap that the fuel lasts for, or the current lap if the fuel does not last to its
-/// end. Earliest: the first lap from which a full tank is sufficient for the remaining distance. A
-/// stop before that lap adds a second stop. If the race needs more than one stop from here, the
-/// window opens at the end of the current lap. Returns `None` when no stop is necessary, and on the
-/// last lap.
+/// end. Earliest: the first lap on which a stop does not add one more stop to the race. Returns
+/// `None` when no stop is necessary, and on the last lap.
 pub fn compute_pit_window(
     state: &AppState,
     reference: f32,
@@ -282,11 +280,11 @@ pub fn compute_pit_window(
     // Number of laps for a full tank, minus the safety margin.
     let laps_on_full = laps_on_fuel((capacity - extra_liters).max(0.0), reference) as i32;
 
-    // The first lap from which one full tank gets to the flag. If the car cannot get there, more
-    // stops are necessary, and each lap up to the latest lap is a valid stop.
-    let one_stop_lap = state.get_effective_total_laps() - laps_on_full;
-    let earliest = if one_stop_lap <= latest {
-        one_stop_lap.max(next_stop)
+    let total_laps = state.get_effective_total_laps();
+    let earliest = if laps_on_full > 0 {
+        // A stop on the latest lap needs the fewest tanks to get to the flag.
+        let tanks = (total_laps - latest + laps_on_full - 1) / laps_on_full;
+        next_stop.max(total_laps - tanks * laps_on_full)
     } else {
         next_stop
     };
@@ -629,6 +627,20 @@ mod tests {
     }
 
     #[test]
+    fn the_window_waits_if_a_stop_now_adds_a_stop() {
+        let mut state = Scenario::MidRace.build();
+        state.latest_frame.session_laps_total = 60;
+        put_car(&mut state, 12, 0.35, 42.0);
+
+        // Two tanks are sufficient for 46 laps, so a stop before lap 14 needs a third one.
+        let expected = PitWindow {
+            earliest_lap: 14,
+            latest_lap: 28,
+        };
+        assert_eq!(compute_pit_window(&state, 2.5, CAP, MARGIN), Some(expected));
+    }
+
+    #[test]
     fn the_window_is_not_behind_the_car() {
         let expected = PitWindow {
             earliest_lap: 12,
@@ -778,7 +790,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn the_window_of_one_stop_has_exactly_the_laps_that_need_no_second_stop(
+        fn the_window_has_exactly_the_laps_that_add_no_stop(
             current_lap in 1..100,
             laps_after in 1..100,
             lap_dist_pct in 0.0f32..0.999,
@@ -791,17 +803,19 @@ mod tests {
             let mut state = Scenario::MidRace.build();
             state.latest_frame.session_laps_total = total_laps;
             put_car(&mut state, current_lap, lap_dist_pct, fuel_fraction * capacity);
-            prop_assume!(simulate_plan(&state, rate, capacity, reserve).num_stops == 1);
+            let plan = simulate_plan(&state, rate, capacity, reserve);
+            prop_assume!(plan.can_finish && plan.num_stops > 0);
 
             let fuel_after_lap = f64::from(state.fuel_after_lap(rate));
             let usable = f64::from(capacity - reserve);
-            let needs_no_second_stop = |lap: i32, rate: f64| {
-                let is_in_reach =
-                    lap == current_lap || f64::from(lap - current_lap) * rate <= fuel_after_lap;
-                is_in_reach && f64::from(total_laps - lap) * rate <= usable
-            };
             let laps_at = |rate: f64| -> Vec<i32> {
-                (current_lap..total_laps).filter(|lap| needs_no_second_stop(*lap, rate)).collect()
+                let laps_per_tank = (usable / rate) as i32;
+                (current_lap..total_laps)
+                    .filter(|lap| {
+                        *lap == current_lap || f64::from(lap - current_lap) * rate <= fuel_after_lap
+                    })
+                    .filter(|lap| total_laps - lap <= plan.num_stops * laps_per_tank)
+                    .collect()
             };
             let laps = laps_at(f64::from(rate));
             // Near the edge of a step, a rounding error can change the result.
