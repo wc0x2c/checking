@@ -300,7 +300,34 @@ impl OptionsPage {
             ))
             .child(self.render_weight_jacker(config, window, cx))
             .child(self.render_dimensions(config, window, cx))
+            .child(self.render_updates(config))
             .child(render_config_location())
+    }
+
+    fn render_updates(&self, config: &OverlayConfig) -> impl IntoElement {
+        let model = self.model.clone();
+        ui::section(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(heading("Updates", 18.0, LIGHT_BLUE))
+                .child(caption_row(
+                    "Check at Start:",
+                    Checkbox::new("check-for-updates")
+                        .checked(config.check_for_updates)
+                        .on_click(move |checked: &bool, _, cx| {
+                            let checked = *checked;
+                            model.update(cx, |model, cx| {
+                                model.update_config(cx, |c| c.check_for_updates = checked)
+                            });
+                        }),
+                ))
+                .child(note(
+                    "At each start, the app asks GitHub for the latest release. If it is newer, a \
+                     button at the right of the tabs opens its page. The app does not install it.",
+                )),
+        )
     }
 
     fn render_overlays(&self, config: &OverlayConfig) -> impl IntoElement {

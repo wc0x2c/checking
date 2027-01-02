@@ -35,6 +35,8 @@ pub struct OverlayConfig {
     pub weight_jacker: WeightJackerConfig,
     pub arb: ArbConfig,
     pub locked: bool,
+    /// Ask GitHub for a newer release at each start.
+    pub check_for_updates: bool,
     pub extra_liters: f32,
     /// The folder with the `.ibt` files. `None` is the default folder of iRacing.
     pub telemetry_folder: Option<PathBuf>,
@@ -221,6 +223,7 @@ impl Default for OverlayConfig {
             weight_jacker: WeightJackerConfig::default(),
             arb: ArbConfig::default(),
             locked: true, // The windows cannot move until you unlock them.
+            check_for_updates: true,
             extra_liters: default_extra_liters(),
             telemetry_folder: None,
             listen_address: format!("0.0.0.0:{DEFAULT_PORT}"),
@@ -470,6 +473,7 @@ height = 120.0
             toml::from_str("[relative]\nnum_positions = 5\n").expect("the config is valid");
         let defaults = OverlayConfig::default();
         assert!(cfg.locked);
+        assert!(cfg.check_for_updates);
         assert!(cfg.relative.show_minimap);
         assert_eq!(cfg.relative.window.x, defaults.relative.window.x);
         assert_eq!(cfg.radar_right.x, defaults.radar_right.x);
@@ -485,12 +489,14 @@ height = 120.0
         cfg.save(&path).expect("the first save");
         cfg.relative.buddy_list = vec!["Ann".to_owned()];
         cfg.sender_target = "10.0.0.2:6000".to_owned();
+        cfg.check_for_updates = false;
         cfg.save(&path).expect("the second save");
 
         let loaded = OverlayConfig::load(&path);
         assert_eq!(loaded.problem, None);
         assert_eq!(loaded.config.relative.buddy_list, ["Ann"]);
         assert_eq!(loaded.config.sender_target, "10.0.0.2:6000");
+        assert!(!loaded.config.check_for_updates);
         let files = fs::read_dir(path.parent().expect("a folder")).expect("list");
         assert_eq!(files.count(), 1, "a temporary file is left");
     }

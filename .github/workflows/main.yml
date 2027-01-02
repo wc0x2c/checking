@@ -27,7 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install the libraries that the GUI links
-        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libssl-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 
       - name: Test
         run: just quick-test
@@ -43,7 +43,7 @@ jobs:
         run: cargo fmt --check
       # The build script of fontconfig stops if the library is not there.
       - name: Install the libraries that the GUI links
-        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libssl-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Lint
         run: cargo clippy --all-targets -- -D warnings
       # The iRacing sender compiles only for Windows. The C parts of some

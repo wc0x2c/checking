@@ -29,7 +29,7 @@ jobs:
         run: rustup show
       # `cargo publish` builds each crate before the upload.
       - name: Install the libraries that the GUI links
-        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+        run: sudo apt-get update && sudo apt-get install --yes libfontconfig1-dev libssl-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Run release-plz
         id: release-plz
         uses: release-plz/action@657f8e1af14ddd2a742c9aa156dcf4074329f273 # v0.5.150

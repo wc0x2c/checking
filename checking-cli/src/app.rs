@@ -9,6 +9,7 @@ use gpui::{
     App, AppContext, AsyncApp, Bounds, Context, Entity, Pixels, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
+use update_informer::{Check as _, Version, registry};
 
 use crate::config::OverlayConfig;
 use crate::overlay::{OverlayKind, OverlaySize, OverlayView};
@@ -25,6 +26,8 @@ pub struct AppModel {
     /// The weight jacker settings that the input thread reads. The Options page writes them.
     weight_jacker_config: Arc<Mutex<WeightJackerConfig>>,
     pub config: OverlayConfig,
+    /// The latest release on GitHub, if it is newer than this app.
+    pub newer_version: Option<Version>,
     overlays: Vec<(OverlayKind, WindowHandle<OverlayView>)>,
     /// The size of each open overlay window after the last frame. It tells if the user changed the
     /// size on the Options page or with the resize corner.
@@ -46,6 +49,7 @@ impl AppModel {
             sender_state,
             weight_jacker_config,
             config,
+            newer_version: None,
             overlays: Vec::new(),
             synced_sizes: Vec::new(),
             opening: Vec::new(),
@@ -157,6 +161,42 @@ pub fn start_frame_loop(model: &Entity<AppModel>, cx: &mut App) {
             let Some(model) = weak.upgrade() else { break };
             cx.update(|cx| sync_overlays(&model, cx));
             model.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+/// Looks for a newer release one time, if the user did not turn this off.
+///
+/// A failure goes only to the log, because the app also works without a network.
+pub fn start_update_check(model: &Entity<AppModel>, cx: &mut App) {
+    if !model.read(cx).config.check_for_updates {
+        return;
+    }
+    let weak = model.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx
+            .background_executor()
+            .spawn(async {
+                update_informer::new(
+                    registry::GitHub,
+                    "wc0x2c/checking",
+                    env!("CARGO_PKG_VERSION"),
+                )
+                // With the default interval, the first check is one day after the first start.
+                .interval(Duration::ZERO)
+                .check_version()
+                // The error of the crate cannot go to another thread.
+                .map_err(|e| e.to_string())
+            })
+            .await;
+        let Some(model) = weak.upgrade() else { return };
+        match result {
+            Ok(newer_version) => model.update(cx, |m, cx| {
+                m.newer_version = newer_version;
+                cx.notify();
+            }),
+            Err(e) => log::warn!("Cannot check for a new release: {e}"),
         }
     })
     .detach();
