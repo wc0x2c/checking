@@ -99,6 +99,7 @@ fn main() {
             )
         });
         app::start_frame_loop(&model, cx);
+        app::start_update_check(&model, cx);
 
         // On a small screen, the title bar of a larger window would be above the screen.
         let screen = cx

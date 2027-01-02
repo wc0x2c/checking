@@ -35,6 +35,8 @@ futures = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 dirs = "5.0"
+# Windows has its own TLS, so the cross build compiles no C code for it.
+update-informer = { version = "1.4.0", default-features = false, features = ["github", "native-tls", "ureq"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.52", features = [

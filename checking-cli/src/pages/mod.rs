@@ -15,11 +15,14 @@ use gpui::{
     AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     Render, ScrollHandle, StatefulInteractiveElement, Styled, Window, div, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::tab::{Tab, TabBar};
 
 use crate::app::AppModel;
 use crate::ui::{self, CARD_LINE_HEIGHT, Color, GREEN, LIGHT_GRAY, YELLOW, num, text};
+
+const LATEST_RELEASE_PAGE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -201,6 +204,16 @@ impl Render for MainView {
                 }
                 cx.notify();
             }));
+        // At the end of the tab bar, the button does not move the page when it appears.
+        let tab_bar = match &model.read(cx).newer_version {
+            Some(version) => tab_bar.suffix(
+                Button::new("open-latest-release")
+                    .primary()
+                    .label(format!("Get {version}"))
+                    .on_click(|_, _, cx| cx.open_url(LATEST_RELEASE_PAGE)),
+            ),
+            None => tab_bar,
+        };
 
         div()
             .size_full()

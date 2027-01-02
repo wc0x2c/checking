@@ -33,7 +33,7 @@ $ cargo install checking-cli --locked
 On Linux, the app shows telemetry from a Windows computer. The Sender page tells
 how to connect the two. To install the libraries that the build needs on Ubuntu:
 ```
-$ sudo apt install gcc pkg-config libfontconfig1-dev \
+$ sudo apt install gcc pkg-config libfontconfig1-dev libssl-dev \
     libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
 ```
 

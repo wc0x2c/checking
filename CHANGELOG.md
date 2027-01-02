@@ -21,4 +21,6 @@ First public release.
 - Weight jacker buttons that move the weight jacker many steps.
 - Helmet icon for the Windows program.
 - About page with the version, the commit of the build and the changelog.
+- Notice when a newer release is on GitHub. You can turn off the check on the
+  Options page.
 - Telemetry over TCP, so that the app can run on a second computer.
