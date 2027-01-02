@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "checking-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "checking-fuel",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "checking-fuel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "checking-protocol",
  "chrono",
@@ -926,7 +926,7 @@ dependencies = [
 
 [[package]]
 name = "checking-iracingio"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "checking-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deku",
 ]

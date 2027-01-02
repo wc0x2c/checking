@@ -19,9 +19,9 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-checking-protocol = { path = "../crates/checking-protocol", version = "0.1.0" }
-checking-fuel = { path = "../crates/checking-fuel", version = "0.1.0" }
-checking-iracingio = { path = "../crates/checking-iracingio", version = "0.1.0" }
+checking-protocol = { path = "../crates/checking-protocol", version = "0.1.1" }
+checking-fuel = { path = "../crates/checking-fuel", version = "0.1.1" }
+checking-iracingio = { path = "../crates/checking-iracingio", version = "0.1.1" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }
 gpui-component = "1.1.0"
