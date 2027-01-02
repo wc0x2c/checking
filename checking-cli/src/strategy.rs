@@ -150,7 +150,7 @@ pub fn simulate_plan(
         state.plan_start.lap_position,
         state.get_effective_total_laps(),
         fuel_per_lap,
-        capacity - extra_liters,
+        (capacity - extra_liters).max(0.0),
     )
 }
 
@@ -261,7 +261,8 @@ pub(crate) fn drivable_rate(reference: f32, push: Option<f32>) -> f32 {
 ///
 /// Latest: the last lap that the fuel lasts for, or the current lap if the fuel does not last to its
 /// end. Earliest: the first lap on which a stop does not add one more stop to the race. Returns
-/// `None` when no stop is necessary, and on the last lap.
+/// `None` when no stop is necessary, on the last lap, and when a full tank is not sufficient for one
+/// lap.
 pub fn compute_pit_window(
     state: &AppState,
     reference: f32,
@@ -280,14 +281,14 @@ pub fn compute_pit_window(
     // Number of laps for a full tank, minus the safety margin.
     let laps_on_full = laps_on_fuel((capacity - extra_liters).max(0.0), reference) as i32;
 
+    if laps_on_full == 0 {
+        return None;
+    }
+
+    // A stop on the latest lap needs the fewest tanks to get to the flag.
     let total_laps = state.get_effective_total_laps();
-    let earliest = if laps_on_full > 0 {
-        // A stop on the latest lap needs the fewest tanks to get to the flag.
-        let tanks = (total_laps - latest + laps_on_full - 1) / laps_on_full;
-        next_stop.max(total_laps - tanks * laps_on_full)
-    } else {
-        next_stop
-    };
+    let tanks = (total_laps - latest + laps_on_full - 1) / laps_on_full;
+    let earliest = next_stop.max(total_laps - tanks * laps_on_full);
 
     Some(PitWindow {
         earliest_lap: earliest,
@@ -648,6 +649,17 @@ mod tests {
             latest_lap: 12,
         };
         assert_eq!(window_at(12, 0.35, 0.5), expected);
+    }
+
+    #[test]
+    fn a_reserve_larger_than_the_tank_cannot_finish() {
+        let mut state = Scenario::MidRace.build();
+        put_car(&mut state, 12, 0.35, 42.0);
+        let plan = simulate_plan(&state, 2.5, CAP, CAP + 1.0);
+
+        assert!(!plan.can_finish);
+        assert_eq!(plan.pit_details, [(28, 0.0)]);
+        assert_eq!(compute_pit_window(&state, 2.5, CAP, CAP + 1.0), None);
     }
 
     #[test]
