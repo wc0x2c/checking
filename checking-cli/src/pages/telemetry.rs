@@ -284,7 +284,10 @@ struct LoadedRecording {
 impl LoadedRecording {
     /// This is slow. Do not call it on the UI thread.
     fn read(path: &Path) -> anyhow::Result<Self> {
-        let recording = Recording::read(path)?;
+        Ok(Self::new(Recording::read(path)?))
+    }
+
+    fn new(recording: Recording) -> Self {
         let laps: Vec<LapRow> = LapRideHeight::all(&recording)
             .into_iter()
             .map(|lap| {
@@ -301,7 +304,7 @@ impl LoadedRecording {
         if let Some(index) = worst {
             loaded.select_lap(index);
         }
-        Ok(loaded)
+        loaded
     }
 
     fn select_lap(&mut self, index: usize) {
@@ -362,6 +365,26 @@ impl TelemetryPage {
         if self.read_task.is_none() {
             self.refresh(window, cx);
         }
+    }
+
+    /// Shows a recording as if it was in the file `file_name`.
+    #[cfg(all(test, feature = "screenshots"))]
+    pub fn show_recording(
+        &mut self,
+        file_name: &str,
+        recording: Recording,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = PathBuf::from(file_name);
+        self.files = vec![RecordingFile {
+            path: path.clone(),
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        }];
+        self.update_file_select(Some(&path), window, cx);
+        self.selected_file = Some(path);
+        self.content = Content::Loaded(Box::new(LoadedRecording::new(recording)));
+        cx.notify();
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -18,6 +18,10 @@ name = "checking"
 path = "src/main.rs"
 bench = false
 
+[features]
+# For `just screenshots` only. It makes the tests draw the images of the README.
+screenshots = ["dep:image", "dep:rust-embed", "gpui/test-support", "gpui_platform/test-support"]
+
 [dependencies]
 checking-protocol = { path = "../crates/checking-protocol", version = "0.1.1" }
 checking-fuel = { path = "../crates/checking-fuel", version = "0.1.1" }
@@ -32,6 +36,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 anyhow = { workspace = true }
 futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+# Only for its feature. Without it, a debug build of gpui-kit-assets reads the icons from its source
+# folder, which is not in the container of `just screenshots`.
+rust-embed = { version = "8", features = ["debug-embed"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
 dirs = "5.0"

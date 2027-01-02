@@ -95,12 +95,15 @@ All patches/merge requests are welcome!
 just quick-test              # the unit tests
 just lint                    # rustfmt and clippy
 just release-assets v0.1.0   # the Windows zip of a release, with cross
+just check-screenshots       # are the images of this README up to date?
+just screenshots             # make the images again
 ```
 
 These commands need [just](https://github.com/casey/just) and
 [cargo-nextest](https://nexte.st). `just lint` also needs the MinGW compiler
 (`gcc-mingw-w64-x86-64` on Ubuntu). `just release-assets` also needs Docker,
-[cross](https://github.com/cross-rs/cross), `jq` and `zip`.
+[cross](https://github.com/cross-rs/cross), `jq` and `zip`. The screenshot commands
+need Docker and `jq`, and they work only on x86-64 Linux.
 
 ## License
 MIT or Apache-2.0, at your option.
